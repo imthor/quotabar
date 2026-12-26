@@ -52,6 +52,18 @@ if (System.getenv("QUOTA_KEYSTORE")) {
  android.buildTypes.release.signingConfig = android.signingConfigs.quotaRelease
 }
 `;
+    if (!c.modResults.contents.includes("DebugProbesKt.bin")) {
+      c.modResults.contents += `
+android.packagingOptions.resources.excludes += [
+    'META-INF/LICENSE*',
+    'META-INF/NOTICE*',
+    'META-INF/AL2.0',
+    'META-INF/LGPL2.1',
+    'DebugProbesKt.bin',
+    'kotlin-tooling-metadata.json'
+]
+`;
+    }
     return c;
   });
   withGradleProperties(config, (c) => {
@@ -66,6 +78,9 @@ if (System.getenv("QUOTA_KEYSTORE")) {
     setProp("android.enableShrinkResourcesInReleaseBuilds", "true");
     setProp("android.enableBundleCompression", "true");
     setProp("expo.useLegacyPackaging", "true");
+    setProp("expo.webp.enabled", "true");
+    setProp("expo.webp.animated", "false");
+    setProp("expo.gif.enabled", "false");
     setProp("reactNativeArchitectures", "arm64-v8a");
     return c;
   });
