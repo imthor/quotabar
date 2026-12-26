@@ -28,10 +28,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: android-actions/setup-android@v3
       - working-directory: mobile
         run: |
-          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
           npm ci
           npm test
           npm run export
