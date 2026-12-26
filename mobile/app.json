@@ -1,0 +1,35 @@
+{
+  "expo": {
+    "name": "AI quotas",
+    "slug": "ai-usage-tracker",
+    "version": "0.1.0",
+    "newArchEnabled": false,
+    "userInterfaceStyle": "automatic",
+    "updates": {
+      "enabled": false
+    },
+    "android": {
+      "package": "app.privatequota",
+      "versionCode": 1,
+      "allowBackup": false,
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.REQUEST_INSTALL_PACKAGES"
+      ],
+      "blockedPermissions": [
+        "com.google.android.gms.permission.AD_ID",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      "./plugin.cjs"
+    ],
+    "icon": "./icon.png"
+  }
+}

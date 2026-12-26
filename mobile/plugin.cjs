@@ -1,0 +1,114 @@
+const {
+  withAppBuildGradle,
+  withAndroidManifest,
+  withMainApplication,
+  withDangerousMod,
+} = require("expo/config-plugins");
+const fs = require("node:fs"),
+  path = require("node:path");
+module.exports = (config) => {
+  withAppBuildGradle(config, (c) => {
+    c.modResults.contents = c.modResults.contents.replace(
+      "minSdkVersion rootProject.ext.minSdkVersion",
+      "minSdkVersion 31",
+    );
+    if (!c.modResults.contents.includes("QUOTA_KEYSTORE"))
+      c.modResults.contents += `
+// Optional private signing config for reviewed APKs. Default is a test build.
+if (System.getenv("QUOTA_KEYSTORE")) {
+ android.signingConfigs.create("quotaRelease") {
+   storeFile file(System.getenv("QUOTA_KEYSTORE"))
+   storePassword System.getenv("QUOTA_STORE_PASSWORD")
+   keyAlias System.getenv("QUOTA_ALIAS")
+   keyPassword System.getenv("QUOTA_KEY_PASSWORD")
+ }
+ android.buildTypes.release.signingConfig = android.signingConfigs.quotaRelease
+}
+`;
+    return c;
+  });
+  withAndroidManifest(config, (c) => {
+    const app = c.modResults.manifest.application[0];
+    const receiver = (name, actions) => ({
+      $: { "android:name": "." + name, "android:exported": "false" },
+      "intent-filter": [
+        {
+          action: actions.map((x) => ({
+            $: { "android:name": "android." + x },
+          })),
+        },
+      ],
+    });
+    const widget = receiver("Widget", ["appwidget.action.APPWIDGET_UPDATE"]);
+    widget["meta-data"] = [
+      {
+        $: {
+          "android:name": "android.appwidget.provider",
+          "android:resource": "@xml/widget",
+        },
+      },
+    ];
+    app.receiver = [
+      ...(app.receiver || []).filter(
+        (r) => ![".Alerts", ".Widget"].includes(r.$["android:name"]),
+      ),
+      widget,
+      receiver("Alerts", [
+        "intent.action.BOOT_COMPLETED",
+        "intent.action.TIME_SET",
+        "intent.action.TIMEZONE_CHANGED",
+        "intent.action.MY_PACKAGE_REPLACED",
+        "app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED",
+      ]),
+    ];
+    app.provider = [
+      ...(app.provider || []).filter(
+        (r) => r.$["android:authorities"] !== "app.privatequota.updates",
+      ),
+      {
+        $: {
+          "android:name": "androidx.core.content.FileProvider",
+          "android:authorities": "app.privatequota.updates",
+          "android:exported": "false",
+          "android:grantUriPermissions": "true",
+        },
+        "meta-data": [
+          {
+            $: {
+              "android:name": "android.support.FILE_PROVIDER_PATHS",
+              "android:resource": "@xml/update_paths",
+            },
+          },
+        ],
+      },
+    ];
+    return c;
+  });
+  withMainApplication(config, (c) => {
+    const anchor = "PackageList(this).packages.apply {";
+    if (!c.modResults.contents.includes(anchor))
+      throw Error("Expo native package registration changed");
+    if (!c.modResults.contents.includes("add(QuotaPackage())"))
+      c.modResults.contents = c.modResults.contents.replace(
+        anchor,
+        anchor + "\n              add(QuotaPackage())",
+      );
+    return c;
+  });
+  return withDangerousMod(config, [
+    "android",
+    async (c) => {
+      const dest = path.join(c.modRequest.platformProjectRoot, "app/src/main");
+      const src = path.join(__dirname, "native");
+      fs.cpSync(path.join(src, "res"), path.join(dest, "res"), {
+        recursive: true,
+      });
+      for (const file of fs.readdirSync(src).filter((f) => f.endsWith(".java")))
+        fs.copyFileSync(
+          path.join(src, file),
+          path.join(dest, "java/app/privatequota", file),
+        );
+      return c;
+    },
+  ]);
+};
