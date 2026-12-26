@@ -10,3 +10,4 @@ tiny_http="0.12"
 wait-timeout="0.2"
 subtle="2"
 time={version="=0.3.44",features=["parsing"]}
+qrcode={version="0.14",default-features=false}

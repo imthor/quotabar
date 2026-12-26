@@ -90,7 +90,7 @@ pub fn parse(provider: &str, v: &Value) -> Option<Vec<Value>> {
 
 pub fn read(provider: &str) -> Option<Vec<Value>> {
     let codex = provider == "Codex";
-    let mut child = if codex {
+    let mut child = match if codex {
         let mut c = Command::new("codex");
         c.arg("app-server");
         c
@@ -103,7 +103,13 @@ pub fn read(provider: &str) -> Option<Vec<Value>> {
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .spawn()
-    .ok()?;
+    {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("quota: {provider}: failed to spawn CLI: {err}");
+            return None;
+        }
+    };
     let mut input = child.stdin.take()?;
     let out = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
@@ -137,7 +143,17 @@ pub fn read(provider: &str) -> Option<Vec<Value>> {
         };
         let _ = tx.send(run());
     });
-    let data = rx.recv_timeout(Duration::from_secs(12)).ok().flatten();
+    let data = match rx.recv_timeout(Duration::from_secs(12)) {
+        Ok(Some(v)) => Some(v),
+        Ok(None) => {
+            eprintln!("quota: {provider}: CLI returned unreadable or oversized output");
+            None
+        }
+        Err(_) => {
+            eprintln!("quota: {provider}: timed out after 12s");
+            None
+        }
+    };
     let success = codex
         || child
             .wait_timeout(Duration::from_millis(500))
@@ -147,7 +163,12 @@ pub fn read(provider: &str) -> Option<Vec<Value>> {
     let _ = child.kill();
     let _ = child.wait();
     if !success {
+        eprintln!("quota: {provider}: CLI exited with non-zero status");
         return None;
     }
-    parse(provider, &data?)
+    let parsed = parse(provider, &data?);
+    if parsed.is_none() {
+        eprintln!("quota: {provider}: unable to parse quota windows from CLI output");
+    }
+    parsed
 }

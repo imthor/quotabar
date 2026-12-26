@@ -5,6 +5,7 @@ const {
   model,
   activity,
   points,
+  parsePairingCode,
 } = require("../mobile/data");
 const { release } = require("../mobile/updates");
 const assert = require("node:assert/strict");
@@ -83,6 +84,26 @@ async function run() {
     { schemaVersion: 2 },
   ])
     assert.throws(() => release({ ...releaseInfo, ...bad }, 1));
+  assert.deepEqual(
+    parsePairingCode(
+      "privatequota://pair?url=https%3A%2F%2FStudio.Tail123.ts.net%2F&token=abc123",
+    ),
+    { url: "https://studio.tail123.ts.net", token: "abc123" },
+  );
+  assert.deepEqual(
+    parsePairingCode(
+      JSON.stringify({ url: "https://mac.tail.ts.net/", token: "tok" }),
+    ),
+    { url: "https://mac.tail.ts.net", token: "tok" },
+  );
+  for (const bad of [
+    "",
+    "https://studio.tail123.ts.net",
+    "privatequota://pair?url=http%3A%2F%2Fstudio.tail123.ts.net&token=abc",
+    "privatequota://pair?url=https%3A%2F%2Fexample.com&token=abc",
+    "privatequota://pair?url=https%3A%2F%2Fstudio.tail123.ts.net&token=",
+  ])
+    assert.equal(parsePairingCode(bad), null);
 }
 run().catch((e) => {
   console.error(e);

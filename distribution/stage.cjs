@@ -37,6 +37,10 @@ fs.writeFileSync(path.join(out, tag + ".apk"), bytes, { flag: "wx" });
 fs.cpSync(path.join(__dirname, "site"), path.join(dir, "site"), {
   recursive: true,
 });
+fs.copyFileSync(
+  path.join(__dirname, "../mobile/icon.png"),
+  path.join(dir, "site", "icon.png"),
+);
 function write(name, obj) {
   fs.writeFileSync(path.join(dir, name), JSON.stringify(obj, null, 2) + "\n");
 }
@@ -46,7 +50,15 @@ write("meta.json", {
   slug,
   category: "Productivity",
   tagline: "Private quota tracking and local reset alerts.",
+  summary:
+    "Private Android dashboard for AI coding tool quotas across your computers over Tailscale Serve, with reset countdowns, local Android alarms, home-screen widget, cooking activity heatmaps, and SHA-256 verified in-app updates.",
   platform: "android",
   releaseUrl: "https://github.com/imthor/apps/releases/tag/" + tag,
+  links: [
+    {
+      label: "Privacy Policy",
+      href: "./" + slug + "/privacy-policy.html",
+    },
+  ],
 });
 console.log("Staged", tag, manifest.sha256);

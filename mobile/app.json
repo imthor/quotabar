@@ -14,6 +14,7 @@
       "allowBackup": false,
       "permissions": [
         "android.permission.INTERNET",
+        "android.permission.CAMERA",
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.SCHEDULE_EXACT_ALARM",
         "android.permission.RECEIVE_BOOT_COMPLETED",
@@ -23,11 +24,19 @@
         "com.google.android.gms.permission.AD_ID",
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.WRITE_EXTERNAL_STORAGE",
-        "android.permission.SYSTEM_ALERT_WINDOW"
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.RECORD_AUDIO"
       ]
     },
     "plugins": [
       "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow AI quotas to scan collector pairing QR codes.",
+          "recordAudioAndroid": false
+        }
+      ],
       "./plugin.cjs"
     ],
     "icon": "./icon.png"

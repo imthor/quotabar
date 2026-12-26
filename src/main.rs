@@ -26,6 +26,7 @@ fn now() -> i64 {
 }
 fn db(path: &str) -> Connection {
     let c = Connection::open(path).unwrap();
+    c.busy_timeout(Duration::from_secs(5)).unwrap();
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
@@ -35,16 +36,15 @@ fn db(path: &str) -> Connection {
     .unwrap();
     c
 }
-fn save(c: &Connection, p: &str, a: &str, t: i64, rows: &Value) {
-    c.execute(
+fn save(c: &Connection, p: &str, a: &str, t: i64, rows: &Value) -> rusqlite::Result<()> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
         "INSERT OR REPLACE INTO samples VALUES(?,?,?,?)",
         params![p, a, t, rows.to_string()],
-    )
-    .unwrap();
-    c.execute("DELETE FROM samples WHERE t<?", [t - 30 * 86400])
-        .unwrap();
-    c.execute("DELETE FROM events WHERE t<?", [t - 366 * 86400])
-        .unwrap();
+    )?;
+    tx.execute("DELETE FROM samples WHERE t<?", [t - 30 * 86400])?;
+    tx.execute("DELETE FROM events WHERE t<?", [t - 366 * 86400])?;
+    tx.commit()
 }
 fn query(c: &Connection, cfg: &Config, path: &str, demo: &str) -> Value {
     let mut data = vec![];
@@ -144,7 +144,7 @@ fn seed(c: &Connection, cfg: &Config, mode: &str) {
                 }
                 w.push(json!({"pool":"default","id":id,"label":label,"left":(left+n).min(100),"reset":t+delay}));
             }
-            save(c, p, a, t - n * 300, &json!(w));
+            save(c, p, a, t - n * 300, &json!(w)).unwrap();
         }
         for j in 0..1400 {
             let i = i as i64;
@@ -165,6 +165,52 @@ fn authorized(cfg: &Config, token: &str) -> bool {
     cfg.clients.iter().fold(false, |ok, k| {
         ok | bool::from(k.as_bytes().ct_eq(token.as_bytes()))
     })
+}
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+fn pairing_uri(raw_url: &str, token: &str) -> Result<String, &'static str> {
+    let base = raw_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let host = base.strip_prefix("https://").ok_or(
+        "URL must be a private Tailscale HTTPS origin (https://<device>.<tailnet>.ts.net)",
+    )?;
+    if !host
+        .strip_suffix(".ts.net")
+        .is_some_and(|h| h.contains('.'))
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        || host.starts_with('.')
+        || host.starts_with('-')
+        || host.contains("..")
+    {
+        return Err(
+            "URL must be a private Tailscale HTTPS origin (https://<device>.<tailnet>.ts.net)",
+        );
+    }
+    if token.trim().is_empty() {
+        return Err("Token must not be empty");
+    }
+    Ok(format!(
+        "privatequota://pair?url={}&token={}",
+        percent_encode(&base),
+        percent_encode(token.trim())
+    ))
+}
+fn render_qr(uri: &str) -> String {
+    qrcode::QrCode::new(uri.as_bytes())
+        .expect("Failed to encode pairing QR")
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .build()
 }
 // Deserialize only the hook name and opaque ID. Discard every other field.
 fn codex_stop(directory: &std::path::Path) -> Option<()> {
@@ -239,6 +285,38 @@ fn main() {
                 .collect(),
         }
     };
+    if args.first().is_some_and(|s| s == "pair") {
+        let Some(raw_url) = args.get(1) else {
+            eprintln!("Usage: quota pair https://<device>.<tailnet>.ts.net [client-index]");
+            std::process::exit(2);
+        };
+        let index: usize = args
+            .get(2)
+            .map(|s| s.parse().expect("Invalid client-index"))
+            .unwrap_or(0);
+        let Some(token) = cfg.clients.get(index) else {
+            eprintln!(
+                "Client index {index} out of range ({} client token(s) configured).",
+                cfg.clients.len()
+            );
+            std::process::exit(2);
+        };
+        let uri = match pairing_uri(raw_url, token) {
+            Ok(uri) => uri,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        };
+        println!(
+            "Pairing QR for {} (client #{index}) · {}",
+            cfg.host,
+            raw_url.trim().trim_end_matches('/').to_ascii_lowercase()
+        );
+        println!("{}", render_qr(&uri));
+        println!("Scan in AI quotas -> Devices -> Scan QR code. Keep this terminal private.");
+        return;
+    }
     let c = db(if mode.is_empty() {
         "quota.db"
     } else {
@@ -270,7 +348,9 @@ fn main() {
                         } else {
                             (delay * 2).min(3600)
                         };
-                        save(&conn, &p, &a, now(), &json!(v));
+                        if let Err(err) = save(&conn, &p, &a, now(), &json!(v)) {
+                            eprintln!("quota: failed to save {p} sample: {err}");
+                        }
                         thread::sleep(Duration::from_secs(delay));
                     }
                 });
@@ -376,12 +456,12 @@ mod tests {
         )
         .unwrap();
         let c = db(":memory:");
-        save(&c, "Codex", "a", now() - 700, &json!([{"id":"a"}]));
+        save(&c, "Codex", "a", now() - 700, &json!([{"id":"a"}])).unwrap();
         assert_eq!(
             query(&c, &cfg, "snapshot", "")["data"][0]["status"],
             "stale"
         );
-        save(&c, "Codex", "a", now(), &Value::Null);
+        save(&c, "Codex", "a", now(), &Value::Null).unwrap();
         assert_eq!(
             query(&c, &cfg, "snapshot", "")["data"][0]["status"],
             "error"
@@ -393,5 +473,21 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn pair_uri_and_qr() {
+        let uri = pairing_uri("HTTPS://Studio.Tail123.ts.net/", "a".repeat(32).as_str()).unwrap();
+        assert_eq!(
+            uri,
+            format!(
+                "privatequota://pair?url=https%3A%2F%2Fstudio.tail123.ts.net&token={}",
+                "a".repeat(32)
+            )
+        );
+        assert!(render_qr(&uri).contains('█'));
+        assert!(pairing_uri("http://studio.tail123.ts.net", "tok").is_err());
+        assert!(pairing_uri("https://foo.ts.net", "tok").is_err());
+        assert!(pairing_uri("https://example.com", "tok").is_err());
+        assert!(pairing_uri("https://studio.tail123.ts.net", "").is_err());
     }
 }

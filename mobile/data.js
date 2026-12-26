@@ -182,4 +182,53 @@ function points(sources, key, from) {
             out.set(r.observed, { ...w, time: r.observed });
   return [...out.values()].sort((a, b) => a.time - b.time);
 }
-module.exports = { model, read, second, schedule, activity, points, sample };
+function parsePairingCode(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  let url = "",
+    token = "";
+  if (trimmed.startsWith("privatequota://pair?")) {
+    const query = trimmed.slice("privatequota://pair?".length);
+    for (const part of query.split("&")) {
+      const idx = part.indexOf("=");
+      if (idx < 0) continue;
+      const key = part.slice(0, idx);
+      let val = "";
+      try {
+        val = decodeURIComponent(part.slice(idx + 1));
+      } catch {
+        return null;
+      }
+      if (key === "url") url = val;
+      else if (key === "token") token = val;
+    }
+  } else if (trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (typeof obj.url === "string") url = obj.url;
+      if (typeof obj.token === "string") token = obj.token;
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  const base = url.trim().toLowerCase().replace(/\/$/, "");
+  const cleanToken = token.trim();
+  if (
+    !/^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.ts\.net$/.test(base) ||
+    !cleanToken
+  )
+    return null;
+  return { url: base, token: cleanToken };
+}
+module.exports = {
+  model,
+  read,
+  second,
+  schedule,
+  activity,
+  points,
+  sample,
+  parsePairingCode,
+};

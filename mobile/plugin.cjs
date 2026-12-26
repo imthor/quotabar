@@ -1,6 +1,7 @@
 const {
   withAppBuildGradle,
   withAndroidManifest,
+  withGradleProperties,
   withMainApplication,
   withDangerousMod,
 } = require("expo/config-plugins");
@@ -21,9 +22,16 @@ module.exports = (config) => {
         }`,
       );
     }
+    if (!c.modResults.contents.includes('resourceConfigurations += ["en"]')) {
+      c.modResults.contents = c.modResults.contents.replace(
+        /versionName\s+"[^"]+"/,
+        (match) => `${match}\n        resourceConfigurations += ["en"]`,
+      );
+    }
     if (!c.modResults.contents.includes("QUOTA_KEYSTORE"))
       c.modResults.contents += `
-// Optional private signing config for reviewed APKs. Default is a test build.
+// Optional private signing config for reviewed APKs (env vars or ~/.android/ai-usage-tracker-release.properties).
+def quotaPropsFile = file("\${System.getProperty('user.home')}/.android/ai-usage-tracker-release.properties")
 if (System.getenv("QUOTA_KEYSTORE")) {
  android.signingConfigs.create("quotaRelease") {
    storeFile file(System.getenv("QUOTA_KEYSTORE"))
@@ -32,8 +40,33 @@ if (System.getenv("QUOTA_KEYSTORE")) {
    keyPassword System.getenv("QUOTA_KEY_PASSWORD")
  }
  android.buildTypes.release.signingConfig = android.signingConfigs.quotaRelease
+} else if (quotaPropsFile.exists()) {
+ def quotaProps = new Properties()
+ quotaPropsFile.withInputStream { quotaProps.load(it) }
+ android.signingConfigs.create("quotaRelease") {
+   storeFile file(quotaProps['storeFile'])
+   storePassword quotaProps['storePassword']
+   keyAlias quotaProps['keyAlias']
+   keyPassword quotaProps['keyPassword']
+ }
+ android.buildTypes.release.signingConfig = android.signingConfigs.quotaRelease
 }
 `;
+    return c;
+  });
+  withGradleProperties(config, (c) => {
+    const setProp = (key, value) => {
+      const existing = c.modResults.find(
+        (p) => p.type === "property" && p.key === key,
+      );
+      if (existing) existing.value = value;
+      else c.modResults.push({ type: "property", key, value });
+    };
+    setProp("android.enableMinifyInReleaseBuilds", "true");
+    setProp("android.enableShrinkResourcesInReleaseBuilds", "true");
+    setProp("android.enableBundleCompression", "true");
+    setProp("expo.useLegacyPackaging", "true");
+    setProp("reactNativeArchitectures", "arm64-v8a");
     return c;
   });
   withAndroidManifest(config, (c) => {

@@ -8,6 +8,7 @@ import {
   TextInput,
   useColorScheme,
   NativeModules,
+  NativeEventEmitter,
   RefreshControl,
   PermissionsAndroid,
   Platform,
@@ -16,8 +17,17 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import * as SecureStore from "expo-secure-store";
+import { CameraView, useCameraPermissions } from "expo-camera";
 import { StatusBar } from "expo-status-bar";
-import { model, schedule, read, second, activity, points } from "./data";
+import {
+  model,
+  schedule,
+  read,
+  second,
+  activity,
+  points,
+  parsePairingCode,
+} from "./data";
 import { burn } from "./model";
 import { endpoint, release } from "./updates";
 import config from "./app.json";
@@ -112,9 +122,16 @@ function Dashboard() {
     [busy, setBusy] = useState(false),
     [url, setUrl] = useState(""),
     [token, setToken] = useState(""),
+    [scanning, setScanning] = useState(false),
+    [cameraPerm, requestCameraPerm] = useCameraPermissions(),
     [info, setInfo] = useState(""),
     [update, setUpdate] = useState(null),
     [checking, setChecking] = useState(false),
+    [downloading, setDownloading] = useState(false),
+    [progress, setProgress] = useState(null),
+    [apkPath, setApkPath] = useState(null),
+    [awaitingInstall, setAwaitingInstall] = useState(false),
+    [lastChecked, setLastChecked] = useState(null),
     [detail, setDetail] = useState(null),
     [week, setWeek] = useState(true),
     [used, setUsed] = useState(false),
@@ -124,10 +141,22 @@ function Dashboard() {
     [device, setDevice] = useState("");
   const current = useRef(store),
     job = useRef(0),
-    scroll = useRef(null);
+    scroll = useRef(null),
+    scanLock = useRef(false),
+    updateMeta = useRef({ etag: null, lastChecked: null, manifest: null }),
+    awaitingRef = useRef(false),
+    apkPathRef = useRef(null);
+  useEffect(() => {
+    awaitingRef.current = awaitingInstall;
+  }, [awaitingInstall]);
+  useEffect(() => {
+    apkPathRef.current = apkPath;
+  }, [apkPath]);
   function navigate(i) {
     setTab(i);
     setDetail(null);
+    setScanning(false);
+    scanLock.current = false;
     scroll.current?.scrollTo({ y: 0, animated: false });
   }
   const sources = Object.values(store.cache);
@@ -185,60 +214,145 @@ function Dashboard() {
   }
   useEffect(() => {
     if (!native) return;
+    let emitterSub;
+    if (typeof native.addListener === "function") {
+      emitterSub = new NativeEventEmitter(native).addListener(
+        "AppUpdaterProgress",
+        (ev) => {
+          if (ev && typeof ev.progress === "number") setProgress(ev);
+        },
+      );
+    }
+    native.cleanupOldApks?.(null)?.catch?.(() => {});
     native.load().then((raw) => {
       const saved = JSON.parse(raw);
+      if (saved.updateMeta) {
+        updateMeta.current = saved.updateMeta;
+        current.current = { ...current.current, updateMeta: saved.updateMeta };
+        setLastChecked(saved.updateMeta.lastChecked || null);
+        if (saved.updateMeta.manifest) {
+          try {
+            setUpdate(
+              release(
+                saved.updateMeta.manifest,
+                config.expo.android.versionCode,
+              ),
+            );
+          } catch {}
+        }
+      }
       if (saved.hosts?.length) {
         for (const source of Object.values(saved.cache)) source.offline = true;
         current.current = saved;
         setStore(saved);
         refresh();
       } else setTab(3);
+      check(false);
     });
     const clock = setInterval(() => tick(second()), 15000),
       poll = setInterval(refresh, 300000);
     const sub = AppState.addEventListener("change", (v) => {
-      if (v === "active") refresh();
+      if (v !== "active") return;
+      if (
+        awaitingRef.current &&
+        apkPathRef.current &&
+        native.canRequestPackageInstalls
+      ) {
+        native
+          .canRequestPackageInstalls()
+          .then((allowed) => {
+            if (allowed && apkPathRef.current) {
+              awaitingRef.current = false;
+              setAwaitingInstall(false);
+              setInfo("Verified. Confirm installation in Android.");
+              return native.installApk(apkPathRef.current);
+            }
+          })
+          .catch(() => setInfo("Could not launch the Android installer."));
+      } else {
+        refresh();
+        check(false);
+      }
     });
     return () => {
       clearInterval(clock);
       clearInterval(poll);
       sub.remove();
+      emitterSub?.remove?.();
     };
   }, []);
-  async function add(mode) {
+  async function add(mode, pair) {
     let h;
     if (mode) h = { url: "sample", mode, start: second() };
     else {
-      const base = url.trim().toLowerCase().replace(/\/$/, "");
+      const rawUrl = pair ? pair.url : url;
+      const rawToken = pair ? pair.token : token;
+      const base = rawUrl.trim().toLowerCase().replace(/\/$/, "");
       if (
         !/^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.ts\.net$/.test(base) ||
-        !token ||
-        store.hosts.some((x) => x.url === base || x.mode)
-      )
+        !rawToken.trim() ||
+        current.current.hosts.some((x) => x.url === base || x.mode)
+      ) {
+        setScanning(false);
+        scanLock.current = false;
         return Alert.alert(
           "Use a unique Tailscale HTTPS address and token. Remove sample data first.",
         );
+      }
       h = { url: base, id: "quota." + Date.now() };
-      await SecureStore.setItemAsync(h.id, token.trim());
+      await SecureStore.setItemAsync(h.id, rawToken.trim());
       setToken("");
       setUrl("");
+      setScanning(false);
+      scanLock.current = false;
     }
-    persist({ ...store, hosts: [...store.hosts, h] });
+    persist({ ...current.current, hosts: [...current.current.hosts, h] });
     navigate(0);
     refresh();
   }
+  async function startScan() {
+    if (!cameraPerm?.granted) {
+      const res = await requestCameraPerm();
+      if (!res?.granted)
+        return Alert.alert(
+          "Camera permission required",
+          "Allow camera access to scan the QR code from `quota pair`.",
+        );
+    }
+    scanLock.current = false;
+    setScanning(true);
+  }
+  function onQrScanned(event) {
+    if (scanLock.current) return;
+    scanLock.current = true;
+    setScanning(false);
+    const parsed = parsePairingCode(event?.data);
+    if (!parsed) {
+      scanLock.current = false;
+      Alert.alert(
+        "Invalid QR code",
+        "Scan the QR code generated by `quota pair https://<device>.<tailnet>.ts.net`.",
+      );
+      return;
+    }
+    add(undefined, parsed).finally(() => {
+      scanLock.current = false;
+    });
+  }
   async function forget(h) {
     job.current++;
-    const cache = { ...store.cache };
+    const cur = current.current;
+    const cache = { ...cur.cache };
     delete cache[h.url];
     const keys = new Set(
       model(Object.values(cache), second()).windows.map((w) => w.key),
     );
     persist({
-      hosts: store.hosts.filter((x) => x !== h),
+      ...cur,
+      hosts: cur.hosts.filter((x) => x.url !== h.url),
       cache,
       selected: Object.fromEntries(
-        Object.entries(store.selected).filter(([k]) => keys.has(k)),
+        Object.entries(cur.selected).filter(([k]) => keys.has(k)),
       ),
     });
     setAgent("");
@@ -260,52 +374,111 @@ function Dashboard() {
     else delete selected[w.key];
     persist({ ...current.current, selected });
   }
-  async function check() {
-    setChecking(true);
-    setUpdate(null);
+  async function check(force = true) {
+    const meta = { ...updateMeta.current };
+    const lastMs = meta.lastChecked ? Date.parse(meta.lastChecked) : 0;
+    const stale = !lastMs || Date.now() - lastMs >= 6 * 60 * 60 * 1000;
+    if (!force && !stale && meta.manifest) return;
+    if (force) {
+      setChecking(true);
+      setUpdate(null);
+    }
     const ctl = new AbortController(),
       timer = setTimeout(() => ctl.abort(), 12000);
     try {
-      const result = await fetch(endpoint, { signal: ctl.signal });
-      if (result.status === 404) {
-        setInfo("No release published yet.");
-        return;
+      const headers = { Accept: "application/json" };
+      if (meta.etag && !force) headers["If-None-Match"] = meta.etag;
+      const target = force ? endpoint + "?t=" + Date.now() : endpoint;
+      const result = await fetch(target, { headers, signal: ctl.signal });
+      if (result.status === 304) {
+        meta.lastChecked = new Date().toISOString();
+      } else if (result.status === 404) {
+        meta.lastChecked = new Date().toISOString();
+        if (force) setInfo("No release published yet.");
+      } else if (!result.ok) {
+        throw Error();
+      } else {
+        const parsed = await result.json();
+        const newer = release(parsed, config.expo.android.versionCode);
+        if (meta.manifest && meta.manifest.sha256 !== parsed.sha256) {
+          apkPathRef.current = null;
+          setApkPath(null);
+          setProgress(null);
+        }
+        meta.manifest = parsed;
+        meta.etag = result.headers?.get?.("etag") ?? meta.etag;
+        meta.lastChecked = new Date().toISOString();
+        setUpdate(newer);
+        if (force) {
+          setInfo(
+            newer
+              ? newer.required
+                ? "Below the supported version"
+                : "Update available"
+              : "Up to date",
+          );
+        }
       }
-      if (!result.ok) throw Error();
-      const newer = release(
-        await result.json(),
-        config.expo.android.versionCode,
-      );
-      setUpdate(newer);
-      setInfo(
-        newer
-          ? newer.required
-            ? "Below the supported version"
-            : "Update available"
-          : "Up to date",
-      );
+      updateMeta.current = meta;
+      setLastChecked(meta.lastChecked);
+      const nextStore = { ...current.current, updateMeta: meta };
+      current.current = nextStore;
+      native.save(JSON.stringify(nextStore));
     } catch {
-      setInfo("Unable to verify the release manifest.");
+      if (force) setInfo("Unable to verify the release manifest.");
     } finally {
       clearTimeout(timer);
-      setChecking(false);
+      if (force) setChecking(false);
     }
   }
+  async function tryInstall(path) {
+    if (native.canRequestPackageInstalls) {
+      const allowed = await native.canRequestPackageInstalls();
+      if (!allowed) {
+        awaitingRef.current = true;
+        setAwaitingInstall(true);
+        setInfo(
+          'Allow "Install unknown apps" for AI quotas, then return here to finish updating.',
+        );
+        await native.openInstallPermissionSettings();
+        return;
+      }
+    }
+    awaitingRef.current = false;
+    setAwaitingInstall(false);
+    await native.installApk(path);
+    setInfo("Verified. Confirm installation in Android.");
+  }
   async function install() {
-    setChecking(true);
+    if (!update || downloading) return;
+    setDownloading(true);
     try {
-      setInfo(
-        await native.update(
+      let path = apkPathRef.current;
+      if (!path) {
+        setProgress({
+          bytesWritten: 0,
+          totalBytes: update.sizeBytes,
+          progress: 0,
+        });
+        path = await native.downloadApk(
           update.version,
           update.versionCode,
           update.sizeBytes,
           update.sha256,
-        ),
-      );
-    } catch {
-      setInfo("Download or verification failed. Nothing installed.");
-    } finally {
-      setChecking(false);
+        );
+        setApkPath(path);
+        apkPathRef.current = path;
+      }
+      setDownloading(false);
+      await tryInstall(path);
+    } catch (err) {
+      setDownloading(false);
+      if (err?.code === "E_CANCELLED") {
+        setProgress(null);
+        setInfo("Download cancelled.");
+      } else {
+        setInfo("Download or verification failed. Nothing installed.");
+      }
     }
   }
   const reset = (w) => (
@@ -752,25 +925,55 @@ function Dashboard() {
             {!store.hosts.some((h) => h.mode) && (
               <View style={card}>
                 {title("Add collector")}
-                <TextInput
-                  accessibilityLabel="Private HTTPS address"
-                  placeholderTextColor={c.sub}
-                  placeholder="https://device.tailnet.ts.net"
-                  style={input}
-                  autoCapitalize="none"
-                  value={url}
-                  onChangeText={setUrl}
-                />
-                <TextInput
-                  accessibilityLabel="Read-only token"
-                  placeholderTextColor={c.sub}
-                  style={input}
-                  secureTextEntry
-                  placeholder="Read-only token"
-                  value={token}
-                  onChangeText={setToken}
-                />
-                {button("Add device", () => add())}
+                {scanning ? (
+                  <>
+                    {small(
+                      "Point the camera at the QR code from `quota pair`.",
+                    )}
+                    <View
+                      style={{
+                        height: 260,
+                        borderRadius: 14,
+                        overflow: "hidden",
+                        backgroundColor: "#000",
+                      }}
+                    >
+                      <CameraView
+                        style={{ flex: 1 }}
+                        facing="back"
+                        barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+                        onBarcodeScanned={onQrScanned}
+                      />
+                    </View>
+                    {button("Cancel scan", () => {
+                      setScanning(false);
+                      scanLock.current = false;
+                    })}
+                  </>
+                ) : (
+                  <>
+                    {button("Scan QR code", startScan)}
+                    <TextInput
+                      accessibilityLabel="Private HTTPS address"
+                      placeholderTextColor={c.sub}
+                      placeholder="https://device.tailnet.ts.net"
+                      style={input}
+                      autoCapitalize="none"
+                      value={url}
+                      onChangeText={setUrl}
+                    />
+                    <TextInput
+                      accessibilityLabel="Read-only token"
+                      placeholderTextColor={c.sub}
+                      style={input}
+                      secureTextEntry
+                      placeholder="Read-only token"
+                      value={token}
+                      onChangeText={setToken}
+                    />
+                    {button("Add device", () => add())}
+                  </>
+                )}
               </View>
             )}
             {!store.hosts.length && (
@@ -787,8 +990,36 @@ function Dashboard() {
           <View style={card}>
             {title("AI quotas · " + config.expo.version)}
             {small("Checks imthor/apps on GitHub. No quota data is sent.")}
-            {checking ? text("Working…") : button("Check for updates", check)}
-            {text(info)}
+            {lastChecked &&
+              small("Last checked · " + new Date(lastChecked).toLocaleString())}
+            {checking || downloading
+              ? text(
+                  downloading && progress && progress.progress >= 0
+                    ? "Downloading… " + Math.round(progress.progress * 100) + "%"
+                    : "Working…",
+                )
+              : button("Check for updates", () => check(true))}
+            {downloading && progress && progress.progress >= 0 && (
+              <View
+                style={{
+                  height: 6,
+                  borderRadius: 99,
+                  backgroundColor: c.line,
+                  overflow: "hidden",
+                }}
+              >
+                <View
+                  style={{
+                    height: 6,
+                    width: Math.round(progress.progress * 100) + "%",
+                    backgroundColor: c.accent,
+                  }}
+                />
+              </View>
+            )}
+            {downloading &&
+              button("Cancel download", () => native.cancelDownload?.())}
+            {!!info && text(info)}
             {update && (
               <>
                 {title("Version " + update.version)}
@@ -797,7 +1028,12 @@ function Dashboard() {
                   (update.sizeBytes / 1048576).toFixed(1) +
                     " MB · SHA-256 and signing key checked before installation",
                 )}
-                {!checking && button("Download & verify APK", install)}
+                {!checking &&
+                  !downloading &&
+                  button(
+                    apkPath ? "Install verified APK" : "Download & verify APK",
+                    install,
+                  )}
               </>
             )}
           </View>

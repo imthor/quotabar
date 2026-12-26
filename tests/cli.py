@@ -46,3 +46,7 @@ print('{"command":{"data":{"groups":[{"name":"A","buckets":[{"window":"weekly","
         assert db.execute('SELECT p,a,id FROM events').fetchall()==[('Codex','work','a'*32)]
     for path in root.glob('quota.db*'):
         assert b'discard_this_fixture' not in path.read_bytes()
+    pair=subprocess.run([binary,'pair','https://lab.tail123.ts.net'],cwd=root,text=True,capture_output=True,check=True)
+    assert 'Pairing QR for Lab (client #0)' in pair.stdout
+    assert '█' in pair.stdout
+    assert 'x'*48 not in pair.stdout
