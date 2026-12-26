@@ -12,6 +12,15 @@ module.exports = (config) => {
       "minSdkVersion rootProject.ext.minSdkVersion",
       "minSdkVersion 31",
     );
+    if (!c.modResults.contents.includes("abiFilters 'arm64-v8a'")) {
+      c.modResults.contents = c.modResults.contents.replace(
+        "minSdkVersion 31",
+        `minSdkVersion 31
+        if (project.findProperty('reactNativeArchitectures') == 'arm64-v8a') {
+            ndk { abiFilters 'arm64-v8a' }
+        }`,
+      );
+    }
     if (!c.modResults.contents.includes("QUOTA_KEYSTORE"))
       c.modResults.contents += `
 // Optional private signing config for reviewed APKs. Default is a test build.

@@ -1,6 +1,6 @@
 # Android · Expo
 
-Use Node 22+, JDK 17 and an Android SDK with platform 36, build-tools 36.0.0, CMake 3.22.1 and NDK 27.1.12297006. Set ANDROID_HOME and JAVA_HOME. Run from this folder on macOS or Linux.
+Use Node 22+, JDK 17 and an Android SDK with platform 36, build-tools 35.0.0 and 36.0.0, CMake 3.22.1 and NDK 27.1.12297006. Set ANDROID_HOME and JAVA_HOME. Run from this folder on macOS or Linux.
 
 ```sh
 npm ci
