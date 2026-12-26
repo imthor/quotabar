@@ -6,6 +6,7 @@ cargo test --locked
 cargo build --locked
 node tests/model.cjs
 node tests/mobile.cjs
+node tests/hub.cjs
 mkdir -p build
 javac -d build mobile/native/{Timing,Verified}.java tests/{Clock,Integrity}.java
 java -ea -cp build app.privatequota.Clock
