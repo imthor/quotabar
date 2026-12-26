@@ -69,7 +69,7 @@ async function run() {
     versionCode: 3,
     minSupportedVersionCode: 2,
     apkUrl:
-      "https://github.com/imthor/apps/releases/download/ai-usage-tracker-v1.0.0/ai-usage-tracker-v1.0.0.apk",
+      "https://github.com/imthor/apps/releases/download/quotabar-v1.0.0/quotabar-v1.0.0.apk",
     sha256: "a".repeat(64),
     sizeBytes: 33,
     releaseNotes: [],

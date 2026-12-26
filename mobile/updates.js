@@ -1,6 +1,6 @@
-const endpoint = "https://imthor.github.io/apps/ai-usage-tracker/v1/app.json";
+const endpoint = "https://imthor.github.io/apps/quotabar/v1/app.json";
 function release(m, current) {
-  const tag = "ai-usage-tracker-v" + m.version;
+  const tag = "quotabar-v" + m.version;
   if (
     m.schemaVersion !== 1 ||
     !/^\d+\.\d+\.\d+$/.test(m.version) ||

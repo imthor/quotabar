@@ -191,7 +191,7 @@ public class QuotaModule extends ReactContextBaseJavaModule {
     io.execute(
         () -> {
           File dir = updatesDir();
-          String tag = "ai-usage-tracker-v" + version;
+          String tag = "quotabar-v" + version;
           File target = new File(dir, tag + ".apk");
           File tmp = new File(dir, tag + ".apk.tmp");
           HttpsURLConnection conn = null;

@@ -13,7 +13,7 @@ java -ea -cp build app.privatequota.Clock
 java -ea -cp build app.privatequota.Integrity
 python3 tests/api.py
 python3 tests/cli.py
-target/debug/quota demo blocked &
+target/debug/quotabar demo blocked &
 server=$!
 trap 'kill "$server"' EXIT
 for i in {1..60};do

@@ -1,7 +1,7 @@
 import json, subprocess, tempfile, time, socket
 from pathlib import Path
 from http.client import HTTPConnection
-binary=Path('target/debug/quota').resolve()
+binary=Path('target/debug/quotabar').resolve()
 token="a"*48
 with tempfile.TemporaryDirectory() as cwd:
     with socket.socket() as s:

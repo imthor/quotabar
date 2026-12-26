@@ -2,7 +2,7 @@
 import json, tempfile, subprocess, socket, sys, time, os
 from pathlib import Path
 from urllib.request import Request,urlopen
-binary=Path('target/debug/quota').resolve()
+binary=Path('target/debug/quotabar').resolve()
 with tempfile.TemporaryDirectory() as directory:
     root=Path(directory)
     def executable(name,script):

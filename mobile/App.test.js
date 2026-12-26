@@ -88,7 +88,7 @@ test("launch, sample, navigate, review history, forget and check updates", async
   await tap("Check for updates");
   expect(has("No release published yet")).toBe(true);
   expect(global.fetch.mock.calls[0][0]).toMatch(
-    /^https:\/\/imthor\.github\.io\/apps\/ai-usage-tracker\/v1\/app\.json(\?t=\d+)?$/,
+    /^https:\/\/imthor\.github\.io\/apps\/quotabar\/v1\/app\.json(\?t=\d+)?$/,
   );
   // Adding and forgetting a device should preserve persisted updateMeta.
   await tap("Devices");
@@ -117,11 +117,11 @@ test("launch, sample, navigate, review history, forget and check updates", async
     sizeBytes: 1234,
     sha256: "a".repeat(64),
     apkUrl:
-      "https://github.com/imthor/apps/releases/download/ai-usage-tracker-v1.0.0/ai-usage-tracker-v1.0.0.apk",
+      "https://github.com/imthor/apps/releases/download/quotabar-v1.0.0/quotabar-v1.0.0.apk",
   };
   global.fetch.mockResolvedValue({ ok: true, json: async () => manifest });
   NativeModules.Quota.downloadApk = jest.fn(
-    async () => "/cache/verified/ai-usage-tracker-v1.0.0.apk",
+    async () => "/cache/verified/quotabar-v1.0.0.apk",
   );
   await tap("Check for updates");
   expect(has("New quota cards")).toBe(true);
@@ -134,7 +134,7 @@ test("launch, sample, navigate, review history, forget and check updates", async
     manifest.sha256,
   );
   expect(NativeModules.Quota.installApk).toHaveBeenCalledWith(
-    "/cache/verified/ai-usage-tracker-v1.0.0.apk",
+    "/cache/verified/quotabar-v1.0.0.apk",
   );
   global.fetch.mockResolvedValue({
     ok: true,

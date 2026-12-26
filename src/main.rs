@@ -259,8 +259,8 @@ fn main() {
         ""
     };
     let cfg: Config = if mode.is_empty() {
-        let raw =
-            std::fs::read_to_string("config.json").expect("Create config.json or run quota demo");
+        let raw = std::fs::read_to_string("config.json")
+            .expect("Create config.json or run quotabar demo");
         let c: Config = serde_json::from_str(&raw).expect("Invalid config");
         assert!(
             !c.clients.is_empty()
@@ -287,7 +287,7 @@ fn main() {
     };
     if args.first().is_some_and(|s| s == "pair") {
         let Some(raw_url) = args.get(1) else {
-            eprintln!("Usage: quota pair https://<device>.<tailnet>.ts.net [client-index]");
+            eprintln!("Usage: quotabar pair https://<device>.<tailnet>.ts.net [client-index]");
             std::process::exit(2);
         };
         let index: usize = args
@@ -314,7 +314,7 @@ fn main() {
             raw_url.trim().trim_end_matches('/').to_ascii_lowercase()
         );
         println!("{}", render_qr(&uri));
-        println!("Scan in AI quotas -> Devices -> Scan QR code. Keep this terminal private.");
+        println!("Scan in QuotaBar -> Devices -> Scan QR code. Keep this terminal private.");
         return;
     }
     let c = db(if mode.is_empty() {
@@ -349,7 +349,7 @@ fn main() {
                             (delay * 2).min(3600)
                         };
                         if let Err(err) = save(&conn, &p, &a, now(), &json!(v)) {
-                            eprintln!("quota: failed to save {p} sample: {err}");
+                            eprintln!("quotabar: failed to save {p} sample: {err}");
                         }
                         thread::sleep(Duration::from_secs(delay));
                     }

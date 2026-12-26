@@ -37,7 +37,7 @@ jobs:
           ./build.sh
       - uses: actions/upload-artifact@v6
         with:
-          name: quota-expo-test-arm64
+          name: quotabar-expo-test-arm64
           path: mobile/android/app/build/outputs/apk/release/app-release.apk
   ipad:
     runs-on: macos-latest

@@ -1,13 +1,29 @@
 [package]
-name="quota"
-version="0.1.0"
-edition="2021"
+name = "quotabar"
+version = "0.1.0"
+edition = "2021"
+description = "Private local AI coding tool quota collector, dashboard, and read-only API"
+license = "MIT"
+repository = "https://github.com/imthor/quotabar"
+homepage = "https://imthor.github.io/apps/quotabar/"
+readme = "README.md"
+keywords = ["ai", "quota", "codex", "cli", "dashboard"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+  "/src/**",
+  "/web/**",
+  "/mobile/model.js",
+  "/README.md",
+  "/LICENSE",
+  "/config.example.json",
+]
+
 [dependencies]
-serde={version="1",features=["derive"]}
-serde_json="1"
-rusqlite={version="0.32",features=["bundled"]}
-tiny_http="0.12"
-wait-timeout="0.2"
-subtle="2"
-time={version="=0.3.44",features=["parsing"]}
-qrcode={version="0.14",default-features=false}
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tiny_http = "0.12"
+wait-timeout = "0.2"
+subtle = "2"
+time = { version = "=0.3.44", features = ["parsing"] }
+qrcode = { version = "0.14", default-features = false }

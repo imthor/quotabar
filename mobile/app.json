@@ -1,7 +1,7 @@
 {
   "expo": {
-    "name": "AI quotas",
-    "slug": "ai-usage-tracker",
+    "name": "QuotaBar",
+    "slug": "quotabar",
     "version": "0.1.0",
     "newArchEnabled": false,
     "userInterfaceStyle": "automatic",
@@ -33,7 +33,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow AI quotas to scan collector pairing QR codes.",
+          "cameraPermission": "Allow QuotaBar to scan collector pairing QR codes.",
           "recordAudioAndroid": false
         }
       ],

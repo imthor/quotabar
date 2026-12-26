@@ -1,6 +1,6 @@
 {
-  "name": "AI quotas",
-  "short_name": "Quotas",
+  "name": "QuotaBar",
+  "short_name": "QuotaBar",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f6f8f8",

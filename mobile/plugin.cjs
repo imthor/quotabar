@@ -30,8 +30,8 @@ module.exports = (config) => {
     }
     if (!c.modResults.contents.includes("QUOTA_KEYSTORE"))
       c.modResults.contents += `
-// Optional private signing config for reviewed APKs (env vars or ~/.android/ai-usage-tracker-release.properties).
-def quotaPropsFile = file("\${System.getProperty('user.home')}/.android/ai-usage-tracker-release.properties")
+// Optional private signing config for reviewed APKs (env vars or ~/.android/quotabar-release.properties).
+def quotaPropsFile = file("\${System.getProperty('user.home')}/.android/quotabar-release.properties")
 if (System.getenv("QUOTA_KEYSTORE")) {
  android.signingConfigs.create("quotaRelease") {
    storeFile file(System.getenv("QUOTA_KEYSTORE"))
