@@ -300,6 +300,20 @@ fn main() {
         println!("{{}}");
         return;
     }
+    if let Some(cmd) = args.first() {
+        if !matches!(cmd.as_str(), "demo" | "pair" | "record") {
+            eprintln!("Unknown command: {cmd}. Run `quotabar --help` for usage.");
+            std::process::exit(2);
+        }
+    }
+    if args.first().is_some_and(|s| s == "pair")
+        && args
+            .get(1)
+            .is_some_and(|s| matches!(s.as_str(), "-h" | "--help"))
+    {
+        println!("Usage: quotabar pair [url] [client-index]\n\nShow a pairing QR code. When url is omitted, detects Tailscale MagicDNS and runs `tailscale serve --bg`.");
+        return;
+    }
     let mode = if args.first().is_some_and(|x| x == "demo") {
         args.get(1).map_or("partial", String::as_str)
     } else {
@@ -347,25 +361,20 @@ fn main() {
         }
     };
     if args.first().is_some_and(|s| s == "pair") {
-        let (raw_url, index): (String, usize) = match args.get(1) {
-            None => match setup::ensure_tailscale_serve(cfg.port) {
-                Ok(url) => (url, 0),
-                Err(msg) => {
-                    eprintln!("{msg}");
+        let (explicit_url, index): (Option<String>, usize) = match args.get(1) {
+            None => (None, 0),
+            Some(arg1) if arg1.parse::<usize>().is_ok() => {
+                if args.len() > 2 {
+                    eprintln!("Usage: quotabar pair [url] [client-index]");
                     std::process::exit(2);
                 }
-            },
-            Some(arg1) if arg1.parse::<usize>().is_ok() => {
-                let idx = arg1.parse::<usize>().unwrap();
-                match setup::ensure_tailscale_serve(cfg.port) {
-                    Ok(url) => (url, idx),
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        std::process::exit(2);
-                    }
-                }
+                (None, arg1.parse::<usize>().unwrap())
             }
             Some(arg1) => {
+                if args.len() > 3 {
+                    eprintln!("Usage: quotabar pair [url] [client-index]");
+                    std::process::exit(2);
+                }
                 let idx: usize = args
                     .get(2)
                     .map(|s| {
@@ -375,7 +384,7 @@ fn main() {
                         })
                     })
                     .unwrap_or(0);
-                (arg1.clone(), idx)
+                (Some(arg1.clone()), idx)
             }
         };
         let Some(token) = cfg.clients.get(index) else {
@@ -384,6 +393,16 @@ fn main() {
                 cfg.clients.len()
             );
             std::process::exit(2);
+        };
+        let raw_url = match explicit_url {
+            Some(url) => url,
+            None => match setup::ensure_tailscale_serve(cfg.port) {
+                Ok(url) => url,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
+            },
         };
         let uri = match pairing_uri(&raw_url, token) {
             Ok(uri) => uri,

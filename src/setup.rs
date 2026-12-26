@@ -5,8 +5,10 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::Duration,
 };
+use wait_timeout::ChildExt;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -152,7 +154,7 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -166,6 +168,17 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -209,25 +222,67 @@ fn render_launchd_plist(exe: &Path, data_dir: &Path, path_env: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn escape_systemd_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn render_systemd_unit(exe: &Path, data_dir: &Path, path_env: &str) -> String {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
-        "[Unit]\nDescription=QuotaBar local AI quota collector\nAfter=network.target\n\n[Service]\nWorkingDirectory={}\nExecStart={}\nEnvironment=\"PATH={}\"\nRestart=on-failure\nRestartSec=5\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
-        data_dir.display(),
-        exe.display(),
-        esc(path_env),
+        "[Unit]\nDescription=QuotaBar local AI quota collector\nAfter=network.target\n\n[Service]\nWorkingDirectory=\"{}\"\nExecStart=\"{}\"\nEnvironment=\"PATH={}\"\nRestart=on-failure\nRestartSec=5\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
+        escape_systemd_value(&data_dir.to_string_lossy()),
+        escape_systemd_value(&exe.to_string_lossy()),
+        escape_systemd_value(path_env),
     )
 }
 
-#[cfg(target_os = "macos")]
-fn home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME environment variable is not set".to_string())
+#[cfg(any(target_os = "windows", test))]
+fn render_windows_task_xml(exe: &Path, data_dir: &Path) -> String {
+    let exe_clean = strip_windows_verbatim(&exe.to_string_lossy());
+    let dir_clean = strip_windows_verbatim(&data_dir.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{}</Command>
+      <WorkingDirectory>{}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        xml_escape(&exe_clean),
+        xml_escape(&dir_clean),
+    )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn home_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -299,47 +354,59 @@ fn install_service(exe: &Path, data_dir: &Path) -> Result<(), String> {
         let content = render_systemd_unit(exe, data_dir, &path_env);
         fs::write(&unit_path, content)
             .map_err(|e| format!("Failed to write {}: {e}", unit_path.display()))?;
-        let reload = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
-        let enable = Command::new("systemctl")
-            .args(["--user", "enable", "--now", "quotabar.service"])
-            .output();
-        match (reload, enable) {
-            (Ok(r), Ok(e)) if r.status.success() && e.status.success() => {
-                println!(
-                    "Installed and started systemd user service: {}",
-                    unit_path.display()
-                );
+
+        let run_sc = |args: &[&str]| -> Result<(), String> {
+            match Command::new("systemctl").args(args).output() {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(format!(
+                    "`systemctl {}` failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+                Err(err) => Err(format!("could not run `systemctl`: {err}")),
             }
-            (_, Ok(e)) => {
-                let err = String::from_utf8_lossy(&e.stderr);
-                eprintln!(
-                    "Warning: systemd unit written to {}, but `systemctl --user enable --now` failed: {}",
-                    unit_path.display(),
-                    err.trim()
-                );
-            }
-            (_, Err(err)) => {
-                eprintln!(
-                    "Warning: systemd unit written to {}, but could not run `systemctl`: {err}",
-                    unit_path.display()
-                );
-            }
+        };
+
+        if let Err(msg) = run_sc(&["--user", "daemon-reload"])
+            .and_then(|()| run_sc(&["--user", "enable", "quotabar.service"]))
+            .and_then(|()| run_sc(&["--user", "restart", "quotabar.service"]))
+        {
+            eprintln!(
+                "Warning: systemd unit written to {}, but {msg}",
+                unit_path.display()
+            );
+        } else {
+            println!(
+                "Installed and started systemd user service: {}",
+                unit_path.display()
+            );
         }
         Ok(())
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (data_dir, path_env);
-        let task_cmd = format!("\"{}\"", exe.display());
-        match Command::new("schtasks")
-            .args([
-                "/Create", "/F", "/TN", "QuotaBar", "/SC", "ONLOGON", "/TR", &task_cmd,
-            ])
-            .output()
-        {
+        let _ = path_env;
+        let xml_path = data_dir.join("quotabar-task.xml");
+        let xml = render_windows_task_xml(exe, data_dir);
+        // Write UTF-16LE with BOM as required by schtasks /XML.
+        let mut utf16 = Vec::with_capacity(2 + xml.len() * 2);
+        utf16.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in xml.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&xml_path, utf16)
+            .map_err(|e| format!("Failed to write {}: {e}", xml_path.display()))?;
+        let res = Command::new("schtasks")
+            .arg("/Create")
+            .arg("/F")
+            .arg("/TN")
+            .arg("QuotaBar")
+            .arg("/XML")
+            .arg(&xml_path)
+            .output();
+        let _ = fs::remove_file(&xml_path);
+        match res {
             Ok(out) if out.status.success() => {
                 let _ = Command::new("schtasks")
                     .args(["/Run", "/TN", "QuotaBar"])
@@ -437,8 +504,30 @@ fn uninstall_service(data_dir: &Path) {
     }
 }
 
+fn parse_port(val: &Value) -> Option<u16> {
+    val["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+}
+
 pub fn run_setup(args: &[String]) -> Result<(), String> {
-    let no_service = args.iter().any(|a| a == "--no-service");
+    let mut no_service = false;
+    for arg in args {
+        match arg.as_str() {
+            "--no-service" => no_service = true,
+            "-h" | "--help" => {
+                println!("Usage: quotabar setup [--no-service]\n\nCreate config in the default data directory and install the user background service.");
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument for `quotabar setup`: {other} (expected `--no-service` or `--help`)"
+                ));
+            }
+        }
+    }
+
     let data_dir = default_data_dir()?;
     fs::create_dir_all(&data_dir)
         .map_err(|e| format!("Failed to create {}: {e}", data_dir.display()))?;
@@ -453,7 +542,8 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
         let val: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("Existing {} is invalid JSON: {e}", config_path.display()))?;
-        port = val["port"].as_u64().unwrap_or(8787) as u16;
+        port = parse_port(&val)
+            .ok_or_else(|| format!("Existing {} has an invalid port", config_path.display()))?;
         println!("Using existing config: {}", config_path.display());
     } else {
         port = 8787;
@@ -476,6 +566,7 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
     if !no_service {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Failed to determine quotabar executable path: {e}"))?;
+        #[cfg(not(windows))]
         let exe = fs::canonicalize(&exe).unwrap_or(exe);
         install_service(&exe, &data_dir)?;
     }
@@ -488,14 +579,29 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_uninstall(args: &[String]) -> Result<(), String> {
-    let purge = args.iter().any(|a| a == "--purge");
+    let mut purge = false;
+    for arg in args {
+        match arg.as_str() {
+            "--purge" => purge = true,
+            "-h" | "--help" => {
+                println!("Usage: quotabar uninstall [--purge]\n\nStop and remove the user background service and QuotaBar Tailscale Serve route.\nPass --purge to also delete the data directory.");
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument for `quotabar uninstall`: {other} (expected `--purge` or `--help`)"
+                ));
+            }
+        }
+    }
+
     let data_dir = default_data_dir()?;
 
     let port = fs::read_to_string(data_dir.join("config.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v["port"].as_u64())
-        .unwrap_or(8787) as u16;
+        .and_then(|v| parse_port(&v))
+        .unwrap_or(8787);
 
     uninstall_service(&data_dir);
     remove_tailscale_serve_if_owned(port);
@@ -520,12 +626,28 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
 pub fn parse_tailscale_status(raw: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(raw)
         .map_err(|e| format!("Invalid JSON from `tailscale status --json`: {e}"))?;
-    if let Some(state) = v["BackendState"].as_str() {
-        if state != "Running" {
+    match v["BackendState"].as_str() {
+        Some("Running") => {}
+        Some(state) => {
             return Err(format!(
                 "Tailscale is not connected (state: {state}). Run `tailscale up` first."
             ));
         }
+        None => {
+            return Err(
+                "Could not determine Tailscale connection state. Run `tailscale status` to check."
+                    .into(),
+            );
+        }
+    }
+    if v.get("CertDomains")
+        .and_then(|c| c.as_array())
+        .is_some_and(|domains| domains.is_empty())
+    {
+        return Err(
+            "HTTPS certificates are not enabled on your tailnet. Enable HTTPS in the Tailscale admin console first."
+                .into(),
+        );
     }
     let dns = v["Self"]["DNSName"]
         .as_str()
@@ -542,20 +664,45 @@ pub fn parse_tailscale_status(raw: &str) -> Result<String, String> {
     Ok(format!("https://{dns}"))
 }
 
-pub fn parse_serve_root_proxy(raw: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(raw).ok()?;
-    let web = v.get("Web")?.as_object()?;
-    for (host_port, entry) in web {
-        if host_port.ends_with(":443") {
-            if let Some(handler) = entry.get("Handlers").and_then(|h| h.get("/")) {
-                if let Some(proxy) = handler.get("Proxy").and_then(|p| p.as_str()) {
-                    return Some(proxy.trim_end_matches('/').to_string());
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServeState {
+    pub root_proxy: Option<String>,
+    pub funnel_443: bool,
+}
+
+pub fn parse_serve_status(raw: &str) -> ServeState {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return ServeState {
+            root_proxy: None,
+            funnel_443: false,
+        };
+    };
+    let funnel_443 = v
+        .get("AllowFunnel")
+        .and_then(|f| f.as_object())
+        .is_some_and(|m| {
+            m.iter()
+                .any(|(k, val)| k.ends_with(":443") && val.as_bool() == Some(true))
+        });
+    let mut root_proxy = None;
+    if let Some(web) = v.get("Web").and_then(|w| w.as_object()) {
+        for (host_port, entry) in web {
+            if host_port.ends_with(":443") {
+                if let Some(handler) = entry.get("Handlers").and_then(|h| h.get("/")) {
+                    if let Some(proxy) = handler.get("Proxy").and_then(|p| p.as_str()) {
+                        root_proxy = Some(proxy.trim_end_matches('/').to_string());
+                    } else {
+                        root_proxy = Some(handler.to_string());
+                    }
+                    break;
                 }
-                return Some(handler.to_string());
             }
         }
     }
-    None
+    ServeState {
+        root_proxy,
+        funnel_443,
+    }
 }
 
 fn remove_tailscale_serve_if_owned(port: u16) {
@@ -569,16 +716,60 @@ fn remove_tailscale_serve_if_owned(port: u16) {
         return;
     }
     let target = format!("http://127.0.0.1:{port}");
-    if parse_serve_root_proxy(&String::from_utf8_lossy(&out.stdout)).as_deref()
-        == Some(target.as_str())
-    {
+    let state = parse_serve_status(&String::from_utf8_lossy(&out.stdout));
+    if state.root_proxy.as_deref() == Some(target.as_str()) {
         if let Ok(off) = Command::new("tailscale")
-            .args(["serve", "--https=443", "off"])
+            .args(["serve", "--https=443", "--set-path=/", "off"])
             .output()
         {
             if off.status.success() {
                 println!("Removed Tailscale Serve route for {target}");
             }
+        }
+    }
+}
+
+fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run `{program} {}`: {e}", args.join(" ")))?;
+    match child.wait_timeout(timeout) {
+        Ok(Some(status)) => {
+            if status.success() {
+                Ok(())
+            } else {
+                let out = child.wait_with_output().ok();
+                let detail = out
+                    .as_ref()
+                    .map(|o| {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        if !err.trim().is_empty() {
+                            err.trim().to_string()
+                        } else {
+                            String::from_utf8_lossy(&o.stdout).trim().to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                Err(format!("`{program} {}` failed: {detail}", args.join(" ")))
+            }
+        }
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!(
+                "`{program} {}` timed out (Tailscale Serve may need to be enabled in your admin console). Run `{program} {}` directly to finish activation.",
+                args.join(" "),
+                args.join(" ")
+            ))
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("Failed while waiting for `{program}`: {e}"))
         }
     }
 }
@@ -604,9 +795,14 @@ pub fn ensure_tailscale_serve(port: u16) -> Result<String, String> {
         .output()
     {
         if serve_status.status.success() {
-            if let Some(existing) =
-                parse_serve_root_proxy(&String::from_utf8_lossy(&serve_status.stdout))
-            {
+            let state = parse_serve_status(&String::from_utf8_lossy(&serve_status.stdout));
+            if state.funnel_443 {
+                return Err(
+                    "Tailscale Funnel is enabled on :443, which would expose QuotaBar to the public internet. Disable Funnel first (`tailscale funnel --https=443 off`)."
+                        .into(),
+                );
+            }
+            if let Some(existing) = state.root_proxy {
                 if existing == target {
                     already_configured = true;
                 } else {
@@ -619,20 +815,11 @@ pub fn ensure_tailscale_serve(port: u16) -> Result<String, String> {
     }
 
     if !already_configured {
-        let serve = Command::new("tailscale")
-            .args(["serve", "--bg", &target])
-            .output()
-            .map_err(|e| format!("Failed to run `tailscale serve --bg`: {e}"))?;
-        if !serve.status.success() {
-            let err = String::from_utf8_lossy(&serve.stderr);
-            let out = String::from_utf8_lossy(&serve.stdout);
-            let detail = if !err.trim().is_empty() {
-                err.trim()
-            } else {
-                out.trim()
-            };
-            return Err(format!("`tailscale serve --bg {target}` failed: {detail}"));
-        }
+        run_with_timeout(
+            "tailscale",
+            &["serve", "--bg", &target],
+            Duration::from_secs(15),
+        )?;
     }
 
     Ok(url)
@@ -644,29 +831,45 @@ mod tests {
 
     #[test]
     fn tailscale_status_parsing() {
-        let ok = r#"{"BackendState":"Running","Self":{"DNSName":"Studio.Tail123.ts.net."}}"#;
+        let ok = r#"{"BackendState":"Running","CertDomains":["studio.tail123.ts.net"],"Self":{"DNSName":"Studio.Tail123.ts.net."}}"#;
         assert_eq!(
             parse_tailscale_status(ok).unwrap(),
             "https://studio.tail123.ts.net"
         );
         let stopped = r#"{"BackendState":"Stopped","Self":{"DNSName":"studio.tail123.ts.net."}}"#;
         assert!(parse_tailscale_status(stopped).is_err());
+        let missing_state = r#"{"Self":{"DNSName":"studio.tail123.ts.net."}}"#;
+        assert!(parse_tailscale_status(missing_state).is_err());
+        let no_certs = r#"{"BackendState":"Running","CertDomains":[],"Self":{"DNSName":"studio.tail123.ts.net."}}"#;
+        assert!(parse_tailscale_status(no_certs).is_err());
         let no_dns = r#"{"BackendState":"Running","Self":{"DNSName":""}}"#;
         assert!(parse_tailscale_status(no_dns).is_err());
     }
 
     #[test]
     fn serve_status_parsing() {
-        assert_eq!(parse_serve_root_proxy("{}"), None);
+        assert_eq!(
+            parse_serve_status("{}"),
+            ServeState {
+                root_proxy: None,
+                funnel_443: false
+            }
+        );
         let active = r#"{"Web":{"studio.tail123.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}}}"#;
         assert_eq!(
-            parse_serve_root_proxy(active).as_deref(),
-            Some("http://127.0.0.1:8787")
+            parse_serve_status(active),
+            ServeState {
+                root_proxy: Some("http://127.0.0.1:8787".into()),
+                funnel_443: false
+            }
         );
-        let other = r#"{"Web":{"studio.tail123.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000/"}}}}}"#;
+        let funnel = r#"{"AllowFunnel":{"studio.tail123.ts.net:443":true},"Web":{"studio.tail123.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000/"}}}}}"#;
         assert_eq!(
-            parse_serve_root_proxy(other).as_deref(),
-            Some("http://127.0.0.1:3000")
+            parse_serve_status(funnel),
+            ServeState {
+                root_proxy: Some("http://127.0.0.1:3000".into()),
+                funnel_443: true
+            }
         );
     }
 
@@ -683,13 +886,29 @@ mod tests {
         assert_eq!(xml_escape("a&b<c>"), "a&amp;b&lt;c&gt;");
 
         let unit = render_systemd_unit(
-            Path::new("/home/me/.cargo/bin/quotabar"),
-            Path::new("/home/me/.local/share/quotabar"),
-            "/home/me/.local/bin:/usr/bin",
+            Path::new("/home/me/my bin/quotabar"),
+            Path::new("/home/me/100% data/quotabar"),
+            "/home/me/.local/bin:/usr/bin\nExecStart=/evil",
         );
-        assert!(unit.contains("WorkingDirectory=/home/me/.local/share/quotabar"));
-        assert!(unit.contains("ExecStart=/home/me/.cargo/bin/quotabar"));
+        assert!(unit.contains("WorkingDirectory=\"/home/me/100%% data/quotabar\""));
+        assert!(unit.contains("ExecStart=\"/home/me/my bin/quotabar\""));
+        assert!(unit.contains("Environment=\"PATH=/home/me/.local/bin:/usr/binExecStart=/evil\""));
+        assert!(!unit.contains("\nExecStart=/evil"));
         assert!(unit.contains("UMask=0077"));
+
+        let win = render_windows_task_xml(
+            Path::new(r"\\?\C:\Users\me\quotabar.exe"),
+            Path::new(r"\\?\C:\Users\me\AppData\Local\quotabar"),
+        );
+        assert!(win.contains(r"<Command>C:\Users\me\quotabar.exe</Command>"));
+        assert!(win
+            .contains(r"<WorkingDirectory>C:\Users\me\AppData\Local\quotabar</WorkingDirectory>"));
+        assert!(win.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(win.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\quotabar.exe"),
+            r"\\server\share\quotabar.exe"
+        );
     }
 
     #[test]

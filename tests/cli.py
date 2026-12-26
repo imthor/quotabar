@@ -62,6 +62,7 @@ with tempfile.TemporaryDirectory() as sandbox:
     empty_cwd.mkdir()
     log_file=base/'calls.log'
     serve_state=base/'serve_target.txt'
+    ts_mode=base/'ts_mode.txt'
 
     def bin_script(name,body):
         f=fake_bin/name
@@ -81,20 +82,27 @@ with open({str(log_file)!r},'a') as f:
 ''')
     bin_script('tailscale',f'''
 state=pathlib.Path({str(serve_state)!r})
+mode_file=pathlib.Path({str(ts_mode)!r})
+mode=mode_file.read_text().strip() if mode_file.exists() else 'ok'
 with open({str(log_file)!r},'a') as f:
     f.write('tailscale ' + ' '.join(sys.argv[1:]) + '\\n')
 args=sys.argv[1:]
 if args==['status','--json']:
-    print(json.dumps({{"BackendState":"Running","Self":{{"DNSName":"Studio.Tail999.ts.net."}}}}))
+    if mode=='stopped':
+        print(json.dumps({{"BackendState":"Stopped","Self":{{"DNSName":"Studio.Tail999.ts.net."}}}}))
+    else:
+        print(json.dumps({{"BackendState":"Running","CertDomains":["studio.tail999.ts.net"],"Self":{{"DNSName":"Studio.Tail999.ts.net."}}}}))
 elif args==['serve','status','--json']:
-    if state.exists() and state.read_text().strip():
+    if mode=='funnel':
+        print(json.dumps({{"AllowFunnel":{{"studio.tail999.ts.net:443":True}},"Web":{{"studio.tail999.ts.net:443":{{"Handlers":{{"/grafana":{{"Proxy":"http://127.0.0.1:3001"}}}}}}}}}}))
+    elif state.exists() and state.read_text().strip():
         target=state.read_text().strip()
-        print(json.dumps({{"Web":{{"studio.tail999.ts.net:443":{{"Handlers":{{"/":{{"Proxy":target}}}}}}}}}}))
+        print(json.dumps({{"Web":{{"studio.tail999.ts.net:443":{{"Handlers":{{"/":{{"Proxy":target}},"/grafana":{{"Proxy":"http://127.0.0.1:3001"}}}}}}}}}}))
     else:
         print('{{}}')
 elif len(args)==3 and args[:2]==['serve','--bg']:
     state.write_text(args[2])
-elif args==['serve','--https=443','off']:
+elif args==['serve','--https=443','--set-path=/','off']:
     state.unlink(missing_ok=True)
 else:
     sys.stderr.write('unexpected tailscale args: ' + str(args))
@@ -105,16 +113,35 @@ else:
     data_dir=fake_home/'.local'/'share'/'quotabar'
     cfg_path=data_dir/'config.json'
 
-    # 1. quotabar setup creates private dir, config.json, and background service.
-    setup_res=subprocess.run([binary,'setup'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
-    assert 'Created config:' in setup_res.stdout
+    # 0. Strict CLI arg validation: --help is side-effect-free; unknown flags/subcommands fail.
+    for sub in ['setup','uninstall','pair']:
+        h=subprocess.run([binary,sub,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+        assert f'Usage: quotabar {sub}' in h.stdout
+    assert not data_dir.exists()
+    for bad in [['setup','--bogus'],['uninstall','--purg'],['unknown-cmd']]:
+        res=subprocess.run([binary,*bad],cwd=empty_cwd,env=env,text=True,capture_output=True)
+        assert res.returncode!=0, bad
+
+    # 1. quotabar setup --no-service creates config without installing a background service.
+    nosvc=subprocess.run([binary,'setup','--no-service'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert 'Created config:' in nosvc.stdout
     assert (data_dir.stat().st_mode & 0o777)==0o700
     assert (cfg_path.stat().st_mode & 0o777)==0o600
+    assert not log_file.exists()
+
+    # 2. quotabar setup (full) preserves existing config tokens and installs background service.
     cfg=json.loads(cfg_path.read_text())
     assert cfg['host']=='TestBox'
     assert cfg['port']==8787
     assert len(cfg['clients'])==2 and all(len(t)==64 for t in cfg['clients'])
     assert set(cfg['accounts'].keys())=={'Codex','Antigravity'}
+    # Customize port to verify custom port propagates across setup, pair, and uninstall.
+    cfg['port']=9191
+    cfg_path.write_text(json.dumps(cfg))
+    setup_res=subprocess.run([binary,'setup'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert 'Using existing config:' in setup_res.stdout
+    assert 'http://127.0.0.1:9191/' in setup_res.stdout
+    assert json.loads(cfg_path.read_text())['clients']==cfg['clients']
     if sys.platform=='darwin':
         plist=fake_home/'Library'/'LaunchAgents'/'app.privatequota.plist'
         assert plist.is_file()
@@ -124,34 +151,50 @@ else:
         unit=fake_home/'.config'/'systemd'/'user'/'quotabar.service'
         assert unit.is_file()
         assert str(data_dir) in unit.read_text()
-        assert 'systemctl --user enable --now quotabar.service' in log_file.read_text()
+        assert 'systemctl --user enable quotabar.service' in log_file.read_text()
+        assert 'systemctl --user restart quotabar.service' in log_file.read_text()
 
-    # 2. Re-running quotabar setup preserves existing config.json tokens.
-    setup_again=subprocess.run([binary,'setup'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
-    assert 'Using existing config:' in setup_again.stdout
-    assert json.loads(cfg_path.read_text())['clients']==cfg['clients']
+    # 3. Out-of-range client index fails BEFORE mutating Tailscale Serve.
+    bad_idx=subprocess.run([binary,'pair','99'],cwd=empty_cwd,env=env,text=True,capture_output=True)
+    assert bad_idx.returncode!=0
+    assert 'out of range' in bad_idx.stderr
+    assert not serve_state.exists()
 
-    # 3. Zero-arg quotabar pair from empty cwd uses default data dir, auto-detects Tailscale, and runs serve --bg.
+    # 4. Funnel enabled on :443 is blocked; stopped Tailscale and missing tailscale fail cleanly.
+    ts_mode.write_text('funnel')
+    funnel_res=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True)
+    assert funnel_res.returncode!=0 and 'Funnel' in funnel_res.stderr
+    assert not serve_state.exists()
+
+    ts_mode.write_text('stopped')
+    stopped_res=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True)
+    assert stopped_res.returncode!=0 and 'not connected' in stopped_res.stderr
+
+    no_ts=subprocess.run([binary,'pair'],cwd=empty_cwd,env={**env,'PATH':''},text=True,capture_output=True)
+    assert no_ts.returncode!=0 and 'Could not run `tailscale`' in no_ts.stderr
+    ts_mode.write_text('ok')
+
+    # 5. Zero-arg quotabar pair from empty cwd uses default data dir, custom port, auto-detects Tailscale, and runs serve --bg.
     pair0=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Pairing QR for TestBox (client #0) · https://studio.tail999.ts.net' in pair0.stdout
     assert '█' in pair0.stdout
     assert cfg['clients'][0] not in pair0.stdout
-    assert serve_state.read_text().strip()=='http://127.0.0.1:8787'
+    assert serve_state.read_text().strip()=='http://127.0.0.1:9191'
 
-    # 4. quotabar pair 1 reuses existing serve route without re-running serve --bg.
+    # 6. quotabar pair 1 reuses existing serve route without re-running serve --bg.
     calls_before=log_file.read_text().count('tailscale serve --bg')
     pair1=subprocess.run([binary,'pair','1'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Pairing QR for TestBox (client #1) · https://studio.tail999.ts.net' in pair1.stdout
     assert log_file.read_text().count('tailscale serve --bg')==calls_before
 
-    # 5. Zero-arg quotabar pair refuses to overwrite an unrelated :443 serve target.
+    # 7. Zero-arg quotabar pair refuses to overwrite an unrelated :443 serve target.
     serve_state.write_text('http://127.0.0.1:3000')
     conflict=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True)
     assert conflict.returncode!=0
     assert 'already bound to http://127.0.0.1:3000' in conflict.stderr
-    serve_state.write_text('http://127.0.0.1:8787')
+    serve_state.write_text('http://127.0.0.1:9191')
 
-    # 6. record and codex-stop fall back to default data dir when run from empty cwd.
+    # 8. record and codex-stop fall back to default data dir when run from empty cwd.
     subprocess.run([binary,'record','Codex','1'*32],cwd=empty_cwd,env=env,check=True)
     stop_res=subprocess.run([binary,'codex-stop'],cwd=empty_cwd,env=env,input=json.dumps(dict(hook_event_name='Stop',turn_id='2'*32)),text=True,capture_output=True,check=True)
     assert json.loads(stop_res.stdout)=={}
@@ -160,11 +203,12 @@ else:
         ids={row[0] for row in db.execute('SELECT id FROM events').fetchall()}
         assert ids=={'1'*32,'2'*32}
 
-    # 7. quotabar uninstall removes service + Tailscale Serve route, but preserves data dir.
+    # 9. quotabar uninstall removes service + only the '/' Tailscale Serve route, preserving data dir.
     uninst=subprocess.run([binary,'uninstall'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Data preserved at' in uninst.stdout
     assert cfg_path.is_file()
     assert not serve_state.exists()
+    assert 'tailscale serve --https=443 --set-path=/ off' in log_file.read_text()
     if sys.platform=='darwin':
         assert not (fake_home/'Library'/'LaunchAgents'/'app.privatequota.plist').exists()
         assert 'launchctl bootout gui/' in log_file.read_text()
@@ -172,12 +216,12 @@ else:
         assert not (fake_home/'.config'/'systemd'/'user'/'quotabar.service').exists()
         assert 'systemctl --user disable --now quotabar.service' in log_file.read_text()
 
-    # 8. quotabar uninstall --purge removes the data directory.
+    # 10. quotabar uninstall --purge removes the data directory.
     purge=subprocess.run([binary,'uninstall','--purge'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Removed data directory:' in purge.stdout
     assert not data_dir.exists()
 
-    # 9. --help and --version work cleanly.
+    # 11. --help and --version work cleanly.
     help_res=subprocess.run([binary,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'quotabar setup' in help_res.stdout and 'quotabar uninstall' in help_res.stdout
     ver_res=subprocess.run([binary,'--version'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
