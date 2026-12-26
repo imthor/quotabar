@@ -14,14 +14,20 @@ Open http://127.0.0.1:8787/ on that machine. Stop with Ctrl-C. Replace `partial`
 
 The blocked demo has simultaneous short resets in 42 minutes. Antigravity can resume then. Codex must wait for its weekly limit in 2 days 4 hours. The dashboard treats all applicable limits in each pool together and separate pools as alternatives. One percent left counts as ready. A stale or unsupported tool cannot turn the entire dashboard red.
 
-## Configure one collector per computer
+## Quick setup (one collector per computer)
 
-1. Install via `cargo binstall quotabar`, `cargo install quotabar`, or run `cargo build --release --locked` and copy `target/release/quotabar` (Windows `quotabar.exe`) into a private application directory outside the repository. Create `config.json` there from [the example](config.example.json). The working directory determines the config and SQLite database. Use a user-only directory, e.g. mode 700 with files 600 on Unix, or a user-restricted ACL on Windows.
-2. Generate a different token per client **and** host using a password manager or `openssl rand -hex 32`. Replace every placeholder or remove unused entries. Restart the daemon after editing. Remove a token and restart to revoke it. The collector stores tokens in its local config. Never commit config, database, signing keys or bearer headers.
-3. Give hosts distinct labels. Remove providers you do not want to monitor. Use the same alias on two hosts only for the same provider account. Each CLI reads its active local account. If you switch sign-ins, stop and change aliases first. There is one active account per provider per collector. Clients select the freshest sample per provider, alias, pool and bucket, without summing percentages.
-4. Authenticate supported CLIs locally as the service user. Ensure the same executable directory is on the service PATH. Launch `./quotabar` (PowerShell `.\quotabar.exe`) from the private directory. For a local browser, leave the URL blank and enter the token in Devices.
-5. On your own tailnet, enable HTTPS and restrict access to the collector's TCP 443 to the intended phone and tablet in your Tailscale grants. Check for existing Serve routes first. Run `tailscale serve --bg http://127.0.0.1:8787`, then `tailscale serve status`. Use only the private HTTPS address it reports. Avoid Funnel, port forwarding and public proxies. See [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
-6. Connect the phone or iPad to Tailscale. Add the HTTPS origin and its dedicated token on each client—or on Android, run `./quotabar pair https://<device>.<tailnet>.ts.net [client-index]` from the collector directory and tap **Devices → Scan QR code**. For Safari use the first collector's HTTPS address, then Share → Add to Home Screen. Leave the URL blank for that same origin. For additional collectors add that dashboard's exact HTTPS origin (no trailing slash) to each additional server's `origins` array. The web dashboard stores credentials and cached data in origin-local storage. Trust every host serving it and use a locked device. Android uses SecureStore for tokens and app-private preferences for cached quota data. Forget lost clients and revoke keys on all collectors.
+1. Install via `cargo binstall quotabar`, `cargo install quotabar`, or build with `cargo build --release --locked`.
+2. Run `quotabar setup`. This creates a private data directory (`~/.local/share/quotabar` on macOS/Linux, `%LOCALAPPDATA%\quotabar` on Windows; mode `700` with `config.json` mode `600` on Unix), generates random 64-hex client tokens, detects installed CLIs (`codex`, `agy`), and installs and starts the user background service (LaunchAgent on macOS, systemd user service on Linux, Task Scheduler job on Windows). Re-running `quotabar setup` preserves your existing `config.json`.
+3. Authenticate supported CLIs locally as the service user. To pair a phone over Tailscale, run `quotabar pair` (no arguments): it detects your Tailscale MagicDNS hostname, runs `tailscale serve --bg http://127.0.0.1:<port>`, and prints a pairing QR code to scan in **QuotaBar → Devices → Scan QR code**. Pass a client index (`quotabar pair 1`) for a second device, or an explicit URL (`quotabar pair https://<device>.<tailnet>.ts.net [client-index]`).
+4. To stop and remove the background service (and any Tailscale Serve route pointing to QuotaBar), run `quotabar uninstall`. Pass `--purge` to also delete the data directory.
+
+### Manual configuration & security notes
+
+- `quotabar`, `quotabar pair`, `quotabar record`, and `quotabar codex-stop` read `config.json` and `quota.db` from the current working directory if `./config.json` exists, and otherwise fall back to the default data directory (`~/.local/share/quotabar` or `%LOCALAPPDATA%\quotabar`).
+- To configure manually, copy [the example](config.example.json) to `config.json` in a user-only directory and generate a different token per client **and** host using a password manager or `openssl rand -hex 32`. Restart the daemon after editing. Remove a token and restart to revoke it. Never commit config, database, signing keys or bearer headers.
+- Give hosts distinct labels. Remove providers you do not want to monitor. Use the same alias on two hosts only for the same provider account. Each CLI reads its active local account. If you switch sign-ins, stop and change aliases first. There is one active account per provider per collector. Clients select the freshest sample per provider, alias, pool and bucket, without summing percentages.
+- On your own tailnet, enable HTTPS and restrict access to the collector's TCP 443 to the intended phone and tablet in your Tailscale grants. Avoid Funnel, port forwarding and public proxies. See [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+- For a local browser, open `http://127.0.0.1:8787/`, leave the URL blank, and enter a token in Devices. For Safari on iPad use the first collector's HTTPS address, then Share → Add to Home Screen. For additional collectors add that dashboard's exact HTTPS origin (no trailing slash) to each additional server's `origins` array. The web dashboard stores credentials and cached data in origin-local storage. Trust every host serving it and use a locked device. Android uses SecureStore for tokens and app-private preferences for cached quota data. Forget lost clients and revoke keys on all collectors.
 
 ## Provider and event boundaries
 
@@ -33,25 +39,27 @@ The blocked demo has simultaneous short resets in 42 minutes. Antigravity can re
 
 ## Background start
 
-Run as the account already signed into the tools. Keep the active directory private and configure the full PATH explicitly for GUI login services.
+`quotabar setup` installs the background service automatically and `quotabar uninstall` removes it. If you prefer manual setup, run as the account already signed into the tools, keep the active directory private, and configure the full PATH explicitly for GUI login services:
 
-- **macOS** install a LaunchAgent in `~/Library/LaunchAgents/app.privatequota.plist` with Label `app.privatequota`, ProgramArguments containing the absolute binary path, WorkingDirectory set to the private directory, EnvironmentVariables containing PATH, and RunAtLoad and KeepAlive true. Run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.privatequota.plist`. Stop with `launchctl bootout gui/$(id -u)/app.privatequota`.
-- **Linux** place this unit at `~/.config/systemd/user/quota.service` and copy the binary and config to `~/.local/share/quota`. Adjust PATH to include your CLI installation. Run `systemctl --user daemon-reload`, then `systemctl --user enable --now quota.service`. Stop via `systemctl --user disable --now quota.service`.
+- **macOS** LaunchAgent at `~/Library/LaunchAgents/app.privatequota.plist` with Label `app.privatequota`, ProgramArguments containing the absolute binary path, WorkingDirectory set to `~/.local/share/quotabar`, EnvironmentVariables containing PATH, and RunAtLoad and KeepAlive true. Start with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.privatequota.plist` and stop with `launchctl bootout gui/$(id -u)/app.privatequota`.
+- **Linux** systemd user unit at `~/.config/systemd/user/quotabar.service`. Run `systemctl --user daemon-reload`, then `systemctl --user enable --now quotabar.service`. Stop via `systemctl --user disable --now quotabar.service`.
 
 ```ini
 [Unit]
-Description=Local AI quota collector
+Description=QuotaBar local AI quota collector
+After=network.target
 [Service]
-WorkingDirectory=%h/.local/share/quota
-ExecStart=%h/.local/share/quota/quotabar
+WorkingDirectory=%h/.local/share/quotabar
+ExecStart=%h/.cargo/bin/quotabar
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
+RestartSec=5
 UMask=0077
 [Install]
 WantedBy=default.target
 ```
 
-- **Windows** create a Task Scheduler task at logon for your own user, without elevation. Choose the absolute executable as Program, the private directory as Start in, allow restart on failure, disable the execution time limit, and select Do not start a new instance. Stop or disable the task to shut down. Use native CLI executables accessible from that user's PATH.
+- **Windows** Task Scheduler task (`QuotaBar`) at logon for your own user, without elevation, pointing to `quotabar.exe`. Stop or disable the task to shut down. Use native CLI executables accessible from that user's PATH.
 
 ## Clients, updates and tests
 

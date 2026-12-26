@@ -1,9 +1,11 @@
 mod adapters;
+mod setup;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -24,7 +26,7 @@ fn now() -> i64 {
         .unwrap()
         .as_secs() as i64
 }
-fn db(path: &str) -> Connection {
+fn db(path: impl AsRef<Path>) -> Connection {
     let c = Connection::open(path).unwrap();
     c.busy_timeout(Duration::from_secs(5)).unwrap();
     c.execute_batch(
@@ -244,12 +246,57 @@ fn codex_stop(directory: &std::path::Path) -> Option<()> {
     .ok()?;
     Some(())
 }
+fn print_help() {
+    println!(
+        "quotabar {} - Private local AI coding tool quota collector
+
+Usage:
+  quotabar                             Start the collector server
+  quotabar setup [--no-service]        Create config and install background service
+  quotabar uninstall [--purge]         Stop and remove background service
+  quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
+  quotabar demo [mode]                 Run in-memory demo (partial|ready|blocked|stale|offline)
+  quotabar record <provider> <hex-id>  Record a completed run event
+  quotabar codex-stop [dir]            Codex Stop hook handler",
+        env!("CARGO_PKG_VERSION")
+    );
+}
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|s| s == "codex-stop") {
-        if let Some(dir) = args.get(1) {
-            let _ = codex_stop(std::path::Path::new(dir));
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "-h" | "--help" | "help"))
+    {
+        print_help();
+        return;
+    }
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "-V" | "--version"))
+    {
+        println!("quotabar {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.first().is_some_and(|s| s == "setup") {
+        if let Err(err) = setup::run_setup(&args[1..]) {
+            eprintln!("quotabar setup: {err}");
+            std::process::exit(1);
         }
+        return;
+    }
+    if args.first().is_some_and(|s| s == "uninstall") {
+        if let Err(err) = setup::run_uninstall(&args[1..]) {
+            eprintln!("quotabar uninstall: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().is_some_and(|s| s == "codex-stop") {
+        let dir = args
+            .get(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(setup::resolve_data_dir);
+        let _ = codex_stop(&dir);
         println!("{{}}");
         return;
     }
@@ -258,9 +305,23 @@ fn main() {
     } else {
         ""
     };
+    let data_dir = if mode.is_empty() {
+        setup::resolve_data_dir()
+    } else {
+        PathBuf::from(".")
+    };
     let cfg: Config = if mode.is_empty() {
-        let raw = std::fs::read_to_string("config.json")
-            .expect("Create config.json or run quotabar demo");
+        let config_path = data_dir.join("config.json");
+        let raw = match std::fs::read_to_string(&config_path) {
+            Ok(raw) => raw,
+            Err(_) => {
+                eprintln!(
+                    "No config.json found in current directory or {}. Run `quotabar setup` or `quotabar demo`.",
+                    data_dir.display()
+                );
+                std::process::exit(1);
+            }
+        };
         let c: Config = serde_json::from_str(&raw).expect("Invalid config");
         assert!(
             !c.clients.is_empty()
@@ -286,14 +347,37 @@ fn main() {
         }
     };
     if args.first().is_some_and(|s| s == "pair") {
-        let Some(raw_url) = args.get(1) else {
-            eprintln!("Usage: quotabar pair https://<device>.<tailnet>.ts.net [client-index]");
-            std::process::exit(2);
+        let (raw_url, index): (String, usize) = match args.get(1) {
+            None => match setup::ensure_tailscale_serve(cfg.port) {
+                Ok(url) => (url, 0),
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
+            },
+            Some(arg1) if arg1.parse::<usize>().is_ok() => {
+                let idx = arg1.parse::<usize>().unwrap();
+                match setup::ensure_tailscale_serve(cfg.port) {
+                    Ok(url) => (url, idx),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            Some(arg1) => {
+                let idx: usize = args
+                    .get(2)
+                    .map(|s| {
+                        s.parse().unwrap_or_else(|_| {
+                            eprintln!("Invalid client-index: {s}");
+                            std::process::exit(2);
+                        })
+                    })
+                    .unwrap_or(0);
+                (arg1.clone(), idx)
+            }
         };
-        let index: usize = args
-            .get(2)
-            .map(|s| s.parse().expect("Invalid client-index"))
-            .unwrap_or(0);
         let Some(token) = cfg.clients.get(index) else {
             eprintln!(
                 "Client index {index} out of range ({} client token(s) configured).",
@@ -301,7 +385,7 @@ fn main() {
             );
             std::process::exit(2);
         };
-        let uri = match pairing_uri(raw_url, token) {
+        let uri = match pairing_uri(&raw_url, token) {
             Ok(uri) => uri,
             Err(msg) => {
                 eprintln!("{msg}");
@@ -317,11 +401,12 @@ fn main() {
         println!("Scan in QuotaBar -> Devices -> Scan QR code. Keep this terminal private.");
         return;
     }
-    let c = db(if mode.is_empty() {
-        "quota.db"
+    let db_path = if mode.is_empty() {
+        data_dir.join("quota.db")
     } else {
-        ":memory:"
-    });
+        PathBuf::from(":memory:")
+    };
+    let c = db(&db_path);
     if args.first().is_some_and(|s| s == "record") {
         let p = &args[1];
         let id = &args[2];
@@ -338,8 +423,9 @@ fn main() {
     if mode.is_empty() {
         for (p, a) in cfg.accounts.clone() {
             if matches!(p.as_str(), "Codex" | "Antigravity") {
+                let db_path = db_path.clone();
                 thread::spawn(move || {
-                    let conn = db("quota.db");
+                    let conn = db(&db_path);
                     let mut delay = 300;
                     loop {
                         let v = adapters::read(&p);

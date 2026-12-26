@@ -124,7 +124,7 @@ pub fn read(provider: &str) -> Option<Vec<Value>> {
                     .then(|| serde_json::from_slice(&buf).ok())
                     .flatten();
             }
-            writeln!(input,"{}",json!({"method":"initialize","id":1,"params":{"clientInfo":{"name":"quotabar","version":"0.1.0","title":"QuotaBar"}}})).ok()?;
+            writeln!(input,"{}",json!({"method":"initialize","id":1,"params":{"clientInfo":{"name":"quotabar","version":env!("CARGO_PKG_VERSION"),"title":"QuotaBar"}}})).ok()?;
             for line in r.lines() {
                 let v: Value = serde_json::from_str(&line.ok()?).ok()?;
                 if v["id"] == 1 && v.get("result").is_some() {
