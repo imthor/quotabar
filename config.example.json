@@ -1,0 +1,11 @@
+{
+  "host": "Studio",
+  "port": 8787,
+  "clients": ["REPLACE_WITH_UNIQUE_RANDOM_PHONE_TOKEN", "REPLACE_WITH_UNIQUE_RANDOM_TABLET_TOKEN"],
+  "accounts": {
+    "Codex": "work",
+    "Antigravity": "personal",
+    "Grok Build": "personal"
+  },
+  "origins": []
+}

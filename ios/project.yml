@@ -1,0 +1,22 @@
+name: Quotas
+targets:
+  Quotas:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - Quotas.swift
+      - path: ../web
+        type: folder
+        buildPhase: resources
+    preBuildScripts:
+      - name: Bundle shared model
+        script: cp ../mobile/model.js ../web/model.js
+
+
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: app.privatequota.dashboard
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+      SWIFT_VERSION: "5.0"

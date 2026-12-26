@@ -1,0 +1,15 @@
+/target
+/build
+*.db*
+config.json
+*.keystore
+.DS_Store
+ios/*.xcodeproj/
+__pycache__/
+mobile/node_modules/
+mobile/.expo/
+mobile/android/
+mobile/dist/
+mobile/.env*
+*.jks
+/web/model.js
