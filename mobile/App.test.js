@@ -216,7 +216,7 @@ test("data from version 0.1.0 opens, and an offline device keeps its quotas", as
 test("updates are found, downloaded once and handed to Android", async () => {
   await open();
   await tap("Settings");
-  expect(has("Version 0.2.0")).toBe(true);
+  expect(has("Version 0.3.0")).toBe(true);
   await tap("Check for updates");
   expect(has("You have the latest version")).toBe(true);
   release = { ok: true, status: 200, json: async () => manifest };
