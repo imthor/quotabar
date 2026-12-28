@@ -252,10 +252,14 @@ a.row:hover {
   grid-column: 2;
   min-height: 18px;
 }
+/* The column says this on screen. */
 .cell .label {
-  display: none;
-  color: var(--sub);
-  font-size: 13px;
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
 }
 .bar {
   height: 6px;
@@ -490,13 +494,16 @@ form .error {
     font-size: 24px;
   }
   .brand b,
-  .head {
+  .head span:first-child {
     display: none;
+  }
+  .head,
+  .row {
+    grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
+    gap: 12px 24px;
   }
   .row {
     position: relative;
-    grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
-    gap: 12px 24px;
   }
   .tool {
     grid-column: 1 / -1;
@@ -507,15 +514,11 @@ form .error {
     top: 19px;
   }
   .cell {
-    grid-template-columns: 1fr auto;
-  }
-  .cell .label {
-    display: block;
+    grid-template-columns: 42px 1fr;
   }
   .cell strong {
-    font-size: 17px;
+    font-size: 15px;
   }
-  .cell .bar,
   .cell small {
     grid-column: 1 / -1;
   }

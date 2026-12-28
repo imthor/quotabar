@@ -3,6 +3,7 @@ import { Pressable, View, useWindowDimensions } from "react-native";
 import {
   DAY,
   clock,
+  columnNames,
   headline,
   label,
   level,
@@ -30,24 +31,26 @@ import {
   useTheme,
 } from "./ui";
 
-function Cell({ w, width }) {
+// Two lines, as in `quotabar status`: what is left, then when it resets.
+function Cell({ w }) {
   const c = useTheme(),
     state = level(w),
     color = state === "old" ? c.sub : state ? c.red : c.green;
   return (
-    <View style={{ width, gap: 4 }}>
-      <Small>{label(w)} left</Small>
-      <Txt size={22} bold color={color}>
-        {passed(w) ? "–" : percent(w.left)}
-      </Txt>
-      <View style={{ height: 4, backgroundColor: c.line }}>
-        <View
-          style={{
-            height: 4,
-            width: (passed(w) ? 0 : w.left) + "%",
-            backgroundColor: color,
-          }}
-        />
+    <View style={{ gap: 2 }}>
+      <View style={{ ...row, gap: 8 }}>
+        <Txt bold color={color} style={{ minWidth: 42 }}>
+          {passed(w) ? "–" : percent(w.left)}
+        </Txt>
+        <View style={{ flex: 1, height: 4, backgroundColor: c.line }}>
+          <View
+            style={{
+              height: 4,
+              width: (passed(w) ? 0 : w.left) + "%",
+              backgroundColor: color,
+            }}
+          />
+        </View>
       </View>
       <Small>{resets(w)}</Small>
     </View>
@@ -55,9 +58,7 @@ function Cell({ w, width }) {
 }
 
 export function Quotas({ rows, loading, troubles, onOpen }) {
-  const c = useTheme(),
-    { width } = useWindowDimensions(),
-    half = (width - 2 * PADDING - 24) / 2;
+  const c = useTheme();
   if (!rows.length && loading)
     return (
       <View accessibilityLabel="Loading quotas" style={{ gap: 24 }}>
@@ -71,12 +72,28 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
     );
   const several = (r) =>
     rows.filter((x) => x.provider === r.provider).length > 1;
+  const list = lines(rows),
+    columns = columnNames(list),
+    grid = { flexDirection: "row", gap: 24 };
   return (
     <View style={{ gap: 16 }}>
       <Heading>{rows.length ? headline(rows) : "No quotas yet"}</Heading>
       {troubles}
       <View>
-        {lines(rows).map((l, i) => {
+        {columns.length > 0 && (
+          // Each line below says these names itself to a screen reader.
+          <View
+            importantForAccessibility="no-hide-descendants"
+            style={{ ...grid, paddingBottom: 8 }}
+          >
+            {columns.map((name) => (
+              <Small key={name} style={{ flex: 1 }}>
+                {name} left
+              </Small>
+            ))}
+          </View>
+        )}
+        {list.map((l) => {
           const details = l.repeat
             ? [l.name]
             : [several(l.r) && l.r.account, l.name, note(l.r)];
@@ -84,6 +101,13 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
             <Pressable
               key={l.key || l.r.provider + l.r.account}
               accessibilityRole={l.key ? "button" : undefined}
+              accessibilityLabel={[
+                l.r.provider,
+                ...details,
+                ...l.windows.map((w) => `${label(w)}: ${readout(w)}`),
+              ]
+                .filter(Boolean)
+                .join(", ")}
               disabled={!l.key}
               onPress={() => onOpen(l.key)}
               style={({ pressed }) => ({
@@ -91,7 +115,7 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
                 paddingHorizontal: PADDING,
                 paddingVertical: 18,
                 gap: 12,
-                borderTopWidth: i ? 1 : 0,
+                borderTopWidth: 1,
                 borderColor: c.line,
                 backgroundColor: pressed ? c.hover : c.bg,
               })}
@@ -111,9 +135,15 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
                 {!!l.key && <Icon name="open" size={20} color={c.sub} />}
               </View>
               {l.windows.length > 0 && (
-                <View style={{ ...row, flexWrap: "wrap", gap: 24, rowGap: 16 }}>
-                  {l.windows.map((w) => (
-                    <Cell key={w.key} w={w} width={half} />
+                <View style={grid}>
+                  {columns.map((name) => (
+                    <View key={name} style={{ flex: 1, gap: 12 }}>
+                      {l.windows
+                        .filter((w) => label(w) === name)
+                        .map((w) => (
+                          <Cell key={w.key} w={w} />
+                        ))}
+                    </View>
                   ))}
                 </View>
               )}

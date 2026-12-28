@@ -3,6 +3,7 @@ const {
   headline,
   latest,
   level,
+  columnNames,
   lines,
   mergeBuckets,
   mergeRuns,
@@ -98,6 +99,19 @@ assert.deepEqual(
 );
 assert.equal(level(tool("Codex", 50, at - 1).windows[0]), "old");
 assert.equal(lines([ready]).length, 2);
+// Shortest limit first, whatever order each tool reports.
+const short = { pool: "default", id: "short", minutes: 300, left: 5 },
+  week = { pool: "default", id: "weekly", minutes: 10080, left: 5 },
+  mixed = lines([
+    tool("Grok Build", 5, at, { windows: [week] }),
+    tool("Antigravity", 5, at, { windows: [week, short] }),
+  ]);
+assert.deepEqual(columnNames(mixed), ["5-hour", "Weekly"]);
+assert.deepEqual(
+  mixed[1].windows.map((w) => w.id),
+  ["short", "weekly"],
+);
+assert.deepEqual(columnNames([]), []);
 
 // Reminders follow a moved reset, survive missing data and confirm a real one.
 const before = tool("Codex", 0, at + 60),

@@ -151,6 +151,18 @@ function collect(hosts, cache, problems) {
   );
   return mergeBuckets(rows).map((r) => evaluate(r, now()));
 }
+// Shortest first, as in `quotabar status`. A window can come without its length.
+const minutes = (w) =>
+  w.minutes || { "5-hour": 300, Daily: 1440, Weekly: 10080 }[label(w)] || 1e9;
+// The column names every line shares, so a limit is always in the same place.
+const columnNames = (list) => [
+  ...new Set(
+    list
+      .flatMap((l) => l.windows)
+      .sort((a, b) => minutes(a) - minutes(b))
+      .map(label),
+  ),
+];
 // One line per tool, or per model pool when a tool reports several.
 function lines(rows) {
   return rows.flatMap((r) => {
@@ -158,7 +170,9 @@ function lines(rows) {
     if (!pools.length) return { r, windows: [], name: "", key: "" };
     return pools.map((pool, i) => ({
       r,
-      windows: r.windows.filter((w) => w.pool === pool),
+      windows: r.windows
+        .filter((w) => w.pool === pool)
+        .sort((a, b) => minutes(a) - minutes(b)),
       name: pools.length > 1 && !plain(pool) ? pool : "",
       repeat: i > 0,
       key: key(r.provider, r.account, pool),
@@ -426,6 +440,7 @@ if (typeof module !== "undefined")
     account,
     clock,
     collect,
+    columnNames,
     evaluate,
     fetchRuns,
     headline,

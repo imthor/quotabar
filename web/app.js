@@ -221,13 +221,7 @@
         ? `<h1>No quotas yet</h1>${troubles()}`
         : `<h1 class="skeleton">Loading</h1><div class="table">${'<div class="row"></div>'.repeat(4)}</div>`;
     const list = lines(all),
-      order = { "5-hour": 300, Daily: 1440, Weekly: 10080 },
-      minutes = (c) => order[c] || Infinity;
-    for (const w of list.flatMap((l) => l.windows))
-      if (w.minutes) order[label(w)] = w.minutes;
-    const columns = [
-      ...new Set(list.flatMap((l) => l.windows.map(label))),
-    ].sort((a, b) => (minutes(a) < minutes(b) ? -1 : 1));
+      columns = columnNames(list);
     const several = (r) =>
       all.filter((x) => x.provider === r.provider).length > 1;
     const rows = list.map((l) => {
