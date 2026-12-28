@@ -1,187 +1,135 @@
-const { evaluate, mergeBuckets, summary, bucket } = require("./model");
-const second = () => Math.floor(Date.now() / 1000);
-function sample(start, mode) {
-  const t = start - (mode === "stale" ? 1800 : 0);
-  const data = ["Codex", "Antigravity", "Grok Build"].map((provider, i) => {
-    const waiting = mode !== "ready" && (mode !== "partial" || i !== 2);
-    return {
-      provider,
-      account: "Demo",
-      observed: t,
-      status: "ok",
-      windows: [
-        ...(i === 2
-          ? []
-          : [
-              {
-                id: "short",
-                pool: "default",
-                left: waiting ? 0 : [64, 82][i],
-                label: "5-hour",
-                reset: t + 2520,
-              },
-            ]),
-        {
-          id: "weekly",
-          pool: "default",
-          left: waiting && i !== 1 ? 0 : [38, 46, 18][i],
-          label: "Weekly",
-          reset: t + [187200, 212400, 352800][i],
-        },
-      ],
-    };
-  });
+const {
+  account,
+  clock,
+  fetchRuns,
+  mergeRuns,
+  percent,
+  sample,
+  seriesPath,
+} = require("./model");
+const ADDRESS = /^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.ts\.net$/;
+const address = (text) => text.trim().toLowerCase().replace(/\/+$/, "");
+const validRow = (r) =>
+  typeof r?.provider === "string" &&
+  typeof r.account === "string" &&
+  Array.isArray(r.windows) &&
+  r.windows.every(
+    (w) =>
+      typeof w.left === "number" &&
+      w.left >= 0 &&
+      w.left <= 100 &&
+      typeof w.label === "string",
+  );
+async function get(host, token, path, request = fetch) {
+  if (host.url === "sample") return sample(path);
+  const controller = new AbortController(),
+    timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await request(host.url + "/api/v1/" + path, {
+      headers: { Authorization: "Bearer " + token },
+      signal: controller.signal,
+      redirect: "error",
+    });
+    if (!res.ok) throw Object.assign(Error(), { status: res.status });
+    const body = await res.json();
+    if (body.schema !== 1 || !Array.isArray(body.data)) throw Error();
+    if (path === "snapshot" && !body.data.every(validRow)) throw Error();
+    return body;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+const problem = (e) => (e.status === 401 ? "denied" : "offline");
+
+// Runs from every device that answers. `sources` keeps what each one sent last.
+async function loadRuns(hosts, sources, ask) {
+  await Promise.all(
+    hosts.map(async (h) => {
+      try {
+        sources[h.url] = await fetchRuns(
+          (path) => ask(h, path),
+          hosts.length > 1,
+        );
+      } catch {
+        // Keep what this device sent before.
+      }
+    }),
+  );
+  return Object.keys(sources).length ? mergeRuns(sources) : null;
+}
+// Chart points for one quota window from every device that reports the account.
+async function loadSeries(hosts, cache, r, w, days, ask) {
+  let error = "";
+  const parts = await Promise.all(
+    hosts
+      .filter((h) =>
+        cache[h.url]?.snapshot.data.some((x) => account(x) === account(r)),
+      )
+      .map(async (h) => {
+        try {
+          return (await ask(h, seriesPath(r, w, days))).data;
+        } catch (e) {
+          const name = cache[h.url].snapshot.host;
+          error =
+            e.status === 404
+              ? `Update QuotaBar on ${name} to see its history`
+              : `Can't load history from ${name}`;
+          return [];
+        }
+      }),
+  );
+  return { points: parts.flat().sort((a, b) => a[0] - b[0]), error };
+}
+
+// Version 0.1.0 saved full history, offline flags and five kinds of sample device.
+function migrate(saved) {
+  const hosts = (saved.hosts || []).map((h) =>
+      h.mode ? { url: "sample" } : h,
+    ),
+    cache = {};
+  for (const h of hosts) {
+    const old = saved.cache?.[h.url];
+    if (old?.snapshot) cache[h.url] = old;
+    else if (h.url !== "sample" && old?.data && old.time)
+      cache[h.url] = {
+        snapshot: { host: old.host, time: old.time, data: old.data },
+      };
+  }
   return {
-    host: "Studio",
-    demo: mode,
-    data,
-    history: Array.from({ length: 25 }, (_, n) =>
-      data.map((r) => ({
-        ...r,
-        observed: t - 300 * n,
-        windows: r.windows.map((w) => ({
-          ...w,
-          left: Math.min(100, w.left + n),
-        })),
-      })),
-    ).flat(),
-    events: Array.from({ length: 1200 }, (_, id) => ({
-      id,
-      time: t - id * 25237,
-      provider: data[id % 3].provider,
-      account: "Demo",
-      model: ["gpt-5-codex", "gemini-3-pro", "grok-4"][id % 3],
-    })),
-    offline: mode === "offline",
+    hosts,
+    cache,
+    selected: saved.selected || {},
+    runs: saved.runs || null,
+    updateMeta: saved.updateMeta,
   };
 }
-async function read(host, token, previous, request = fetch) {
-  if (host.mode) return sample(host.start, host.mode);
-  async function get(route) {
-    const controller = new AbortController(),
-      timeout = setTimeout(() => controller.abort(), 12000);
-    try {
-      const res = await request(host.url + "/api/v1/" + route, {
-        headers: { Authorization: "Bearer " + token },
-        signal: controller.signal,
-        redirect: "error",
-      });
-      if (!res.ok) throw Error();
-      const body = await res.json();
-      if (body.schema !== 1 || !Array.isArray(body.data)) throw Error();
-      return body;
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-  try {
-    const snapshot = await get("snapshot");
-    if (
-      !snapshot.data.every(
-        (r) =>
-          Array.isArray(r.windows) &&
-          typeof r.provider === "string" &&
-          typeof r.account === "string" &&
-          r.windows.every(
-            (w) =>
-              typeof w.left === "number" &&
-              w.left >= 0 &&
-              w.left <= 100 &&
-              typeof w.label === "string",
-          ),
-      )
-    )
-      throw Error();
-    const [events, history] = await Promise.all(
-      ["activity", "history"].map((k) =>
-        get(k)
-          .then((r) => r.data)
-          .catch(() => []),
+// One line per tool for the home screen widget. `until` is when that line stops being true.
+function glance(rows) {
+  return rows.map((r) => {
+    if (r.state === "unknown") return { text: `${r.provider}, no recent data` };
+    if (r.state === "waiting")
+      return isFinite(r.at)
+        ? {
+            text: `${r.provider} out until ${clock(r.at)}`,
+            until: r.at,
+            after: `${r.provider} should be back`,
+          }
+        : { text: `${r.provider} out` };
+    // The tightest window decides how much a pool has left. Show the best pool.
+    const pools = [...new Set(r.windows.map((w) => w.pool))].filter(
+      (p, _, all) => p !== "*" || all.length === 1,
+    );
+    const left = Math.max(
+      ...pools.map((p) =>
+        Math.min(
+          ...r.windows
+            .filter((w) => w.pool === p || w.pool === "*")
+            .map((w) => w.left),
+        ),
       ),
     );
-    return {
-      ...snapshot,
-      offline: snapshot.demo === "offline",
-      events,
-      history,
-    };
-  } catch {
-    return {
-      ...(previous || {
-        host: host.url,
-        data: [
-          { provider: "Unknown", account: host.url, observed: 0, windows: [] },
-        ],
-        events: [],
-        history: [],
-      }),
-      offline: true,
-    };
-  }
-}
-function model(sources, now) {
-  const rows = mergeBuckets(
-    sources.flatMap((s) =>
-      s.data.map((r) => ({
-        ...r,
-        host: s.host,
-        status: s.offline ? "offline" : r.status,
-      })),
-    ),
-  ).map((r) => evaluate(r, now));
-  const windows = rows
-    .flatMap((r) =>
-      r.windows.map((w) => ({
-        ...w,
-        provider: r.provider,
-        account: r.account,
-        title: [
-          r.provider,
-          ...(["codex", "default", "*"].includes(w.pool) ? [] : [w.pool]),
-          w.label,
-          r.account,
-        ].join(" · "),
-      })),
-    )
-    .sort((a, b) => (a.reset || Infinity) - (b.reset || Infinity));
-  const next = rows
-    .filter((r) => r.state === "waiting" && Number.isFinite(r.at))
-    .sort((a, b) => a.at - b.at)[0];
-  return { rows, windows, next, state: summary(rows) };
-}
-function schedule(selected, windows, now) {
-  const reminders = { ...selected },
-    due = [];
-  for (const w of windows) {
-    const old = selected[w.key];
-    if (!old || w.state === "unknown" || !(w.reset > now)) continue;
-    if (old.time <= now)
-      due.push({ ...old, confirmed: w.observed >= old.time && w.left > 0 });
-    reminders[w.key] = { id: w.key, title: w.title, time: w.reset };
-  }
-  return { reminders, pending: [...due, ...Object.values(reminders)] };
-}
-function activity(sources) {
-  return [
-    ...new Map(
-      sources.flatMap((s) =>
-        s.events.map((e) => [
-          JSON.stringify([e.provider, e.account, e.id]),
-          { ...e, host: s.host },
-        ]),
-      ),
-    ).values(),
-  ];
-}
-function points(sources, key, from) {
-  const out = new Map();
-  for (const s of sources)
-    for (const r of s.history)
-      if (r.observed >= from)
-        for (const w of r.windows)
-          if (bucket(r, w) === key)
-            out.set(r.observed, { ...w, time: r.observed });
-  return [...out.values()].sort((a, b) => a.time - b.time);
+    return { text: `${r.provider} ${percent(left)} left` };
+  });
 }
 function parsePairingCode(raw) {
   if (typeof raw !== "string") return null;
@@ -214,22 +162,19 @@ function parsePairingCode(raw) {
   } else {
     return null;
   }
-  const base = url.trim().toLowerCase().replace(/\/$/, "");
+  const base = address(url);
   const cleanToken = token.trim();
-  if (
-    !/^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.ts\.net$/.test(base) ||
-    !cleanToken
-  )
-    return null;
+  if (!ADDRESS.test(base) || !cleanToken) return null;
   return { url: base, token: cleanToken };
 }
 module.exports = {
-  model,
-  read,
-  second,
-  schedule,
-  activity,
-  points,
-  sample,
+  ADDRESS,
+  address,
+  get,
+  glance,
+  loadRuns,
+  loadSeries,
+  migrate,
   parsePairingCode,
+  problem,
 };

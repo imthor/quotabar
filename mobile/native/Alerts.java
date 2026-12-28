@@ -3,6 +3,7 @@ package app.privatequota;
 import android.app.*;
 import android.content.*;
 import android.net.Uri;
+import java.util.*;
 import org.json.*;
 
 public class Alerts extends BroadcastReceiver {
@@ -36,7 +37,16 @@ public class Alerts extends BroadcastReceiver {
       JSONArray old = new JSONArray(p.getString("pending", "[]")), items = new JSONArray(payload);
       for (int i = 0; i < old.length(); i++)
         m.cancel(alarm(c, old.getJSONObject(i).getString("id")));
-      p.edit().putString("pending", payload).commit();
+      SharedPreferences.Editor edit = p.edit().putString("pending", payload);
+      // Forget deliveries of resets that are no longer scheduled.
+      Set<String> current = new HashSet<>();
+      for (int i = 0; i < items.length(); i++) {
+        JSONObject item = items.getJSONObject(i);
+        current.add(item.getString("id") + "@" + item.getLong("time") * 1000);
+      }
+      for (String name : p.getAll().keySet())
+        if (!name.equals("pending") && !current.contains(name)) edit.remove(name);
+      edit.commit();
       for (int i = 0; i < items.length(); i++) {
         JSONObject item = items.getJSONObject(i);
         long time = item.getLong("time") * 1000;
@@ -46,8 +56,8 @@ public class Alerts extends BroadcastReceiver {
           if (!n.areNotificationsEnabled()) continue;
           String body =
               item.optBoolean("confirmed")
-                  ? "Reset confirmed. Quota available."
-                  : "Expected reset reached. Availability unverified.";
+                  ? "Your quota has reset."
+                  : "Your quota should have reset. Open QuotaBar to check.";
           n.notify(
               occurrence,
               1,

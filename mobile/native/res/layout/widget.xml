@@ -1,4 +1,4 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/root" android:orientation="vertical" android:layout_width="match_parent" android:layout_height="match_parent" android:background="#1d2124" android:padding="12dp">
-<TextView android:id="@+id/content" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#ffffff"/>
-<Chronometer android:id="@+id/timer" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#b79be9"/>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@android:id/background" android:theme="@android:style/Theme.DeviceDefault.DayNight" android:orientation="vertical" android:layout_width="match_parent" android:layout_height="match_parent" android:background="?android:attr/colorBackground" android:padding="16dp">
+<TextView android:id="@+id/content" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:text="Open QuotaBar to see your quotas" android:lineSpacingExtra="4dp" android:textSize="14sp" android:textColor="?android:attr/textColorPrimary"/>
+<TextView android:id="@+id/updated" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary"/>
 </LinearLayout>

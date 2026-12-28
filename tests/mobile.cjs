@@ -1,68 +1,136 @@
 const {
-  read,
-  sample,
-  schedule,
-  model,
-  activity,
-  points,
+  get,
+  glance,
+  loadRuns,
+  loadSeries,
+  migrate,
   parsePairingCode,
+  problem,
 } = require("../mobile/data");
+const { collect, now } = require("../mobile/model");
 const { release } = require("../mobile/updates");
 const assert = require("node:assert/strict");
 async function run() {
-  const t = 10000;
-  for (const [mode, state] of Object.entries({
-    ready: "ready",
-    partial: "waiting",
-    blocked: "blocked",
-    offline: "unknown",
-    stale: "unknown",
-  })) {
-    const snap = sample(t, mode);
-    const m = model([snap], t);
-    assert.equal(m.state, state);
-    assert.equal(m.windows.length, 5);
-    assert.equal(m.windows[0].reset, m.windows[1].reset);
-    assert.equal(points([snap, snap], m.windows[0].key, 0).length, 25);
-    if (state === "blocked") {
-      assert.equal(m.next.provider, "Antigravity");
-      assert.equal(m.next.at, t + 2520);
-    }
-  }
-  const snap = sample(t, "blocked");
-  const offline = await read(
-    { url: "https://host.test.ts.net" },
-    "test",
-    snap,
-    async () => {
-      throw Error();
+  const url = "https://host.test.ts.net",
+    host = { url },
+    other = { url: "https://other.test.ts.net" };
+  const reply =
+    (body, status = 200) =>
+    async () => ({
+      ok: status === 200,
+      status,
+      json: async () => ({ schema: 1, host: "Studio", ...body }),
+    });
+  const fails = async (request, expected) => {
+    const e = await get(host, "t", "snapshot", request).then(
+      () => assert.fail("should fail"),
+      (e) => e,
+    );
+    assert.equal(problem(e), expected);
+  };
+  await fails(reply({}, 401), "denied");
+  await fails(reply({}, 500), "offline");
+  await fails(reply({ data: [{ provider: "Codex" }] }), "offline");
+  await fails(reply({ schema: 2, data: [] }), "offline");
+
+  // Sample data, and the widget lines made from it.
+  const snapshot = await get({ url: "sample" }, "", "snapshot"),
+    cache = { [url]: { snapshot }, [other.url]: { snapshot } },
+    rows = collect([host], cache, {});
+  assert.deepEqual(
+    rows.map((r) => r.state),
+    ["ready", "waiting", "ready"],
+  );
+  const lines = glance(rows);
+  assert.equal(lines[0].text, "Claude 70% left");
+  assert.match(lines[1].text, /^Codex out until /);
+  assert.ok(lines[1].until > now());
+  assert.equal(
+    glance(collect([host], cache, { [url]: "offline" }))[0].text,
+    "Claude, no recent data",
+  );
+
+  // One device sends totals. Two send events, to match runs both report.
+  const asked = [];
+  const missing = Object.assign(Error(), { status: 404 });
+  const event = { provider: "Codex", account: "sample", id: "1", time: now() };
+  const ask = async (h, path) => {
+    asked.push(path);
+    return { data: path === "activity" ? [event] : [] };
+  };
+  await loadRuns([host], {}, ask);
+  assert.deepEqual(asked.splice(0), ["runs"]);
+  assert.equal((await loadRuns([host, other], {}, ask))[0].runs[1], 1);
+  assert.deepEqual(asked.splice(0), ["activity", "activity"]);
+  const old = async (h, path) => {
+    if (path !== "activity") throw missing;
+    return ask(h, path);
+  };
+  assert.equal((await loadRuns([host], {}, old))[0].runs[1], 1);
+  const down = async () => {
+    throw Error();
+  };
+  assert.equal(await loadRuns([host], {}, down), null);
+  assert.equal(
+    (await loadRuns([host], { [url]: { events: [event] } }, down)).length,
+    1,
+  );
+  const [r] = rows,
+    [w] = r.windows;
+  assert.equal(
+    (await loadSeries([host], cache, r, w, 7, old)).error,
+    "Update QuotaBar on Sample device to see its history",
+  );
+  assert.match(
+    (await loadSeries([host], cache, r, w, 7, down)).error,
+    /^Can't load/,
+  );
+  const both = await loadSeries(
+    [host, other],
+    cache,
+    r,
+    w,
+    7,
+    async (h, path) => {
+      assert.match(
+        path,
+        /provider=Claude&account=sample&pool=default&bucket=short&days=7$/,
+      );
+      return { data: [[h === host ? 2 : 1, 50, 9]] };
     },
   );
-  assert.equal(model([offline], t).state, "unknown");
-  assert.equal(activity([snap, offline]).length, snap.events.length);
-  const { windows } = model([snap], t);
-  const selected = Object.fromEntries(
-    windows
-      .slice(0, 2)
-      .map((w) => [w.key, { id: w.key, time: w.reset, title: w.title }]),
-  );
-  assert.deepEqual(schedule(selected, windows, t).reminders, selected);
-  assert.deepEqual(schedule(selected, [], t).reminders, selected);
-  assert.equal(schedule({}, windows, t).pending.length, 0);
-  const moved = windows
-    .slice(0, 2)
-    .map((w, i) => ({ ...w, reset: t + (i ? 5000 : 1000) }));
-  assert.deepEqual(
-    schedule(selected, moved, t).pending.map((w) => w.time),
-    [11000, 15000],
-  );
-  const confirmed = schedule(
-    selected,
-    moved.map((w) => ({ ...w, left: 50, observed: t + 2520, reset: t + 8000 })),
-    t + 2520,
-  );
-  assert.equal(confirmed.pending.filter((p) => p.confirmed).length, 2);
-  assert.equal(schedule(confirmed.reminders, [], t + 2521).pending.length, 2);
+  assert.deepEqual(both, {
+    points: [
+      [1, 50, 9],
+      [2, 50, 9],
+    ],
+    error: "",
+  });
+
+  // Data saved by version 0.1.0 keeps devices, reminders and the last snapshot only.
+  const saved = migrate({
+    hosts: [host, { url: "sample", mode: "blocked", start: 1 }],
+    cache: {
+      [url]: {
+        host: "Studio",
+        time: 5,
+        data: [],
+        events: [1],
+        history: [1],
+        offline: true,
+      },
+      sample: { host: "Studio", data: [] },
+    },
+    selected: { a: { id: "a", title: "A", time: 1 } },
+  });
+  assert.deepEqual(saved.hosts, [host, { url: "sample" }]);
+  assert.deepEqual(saved.cache, {
+    [url]: { snapshot: { host: "Studio", time: 5, data: [] } },
+  });
+  assert.equal(saved.selected.a.time, 1);
+  assert.deepEqual(migrate(saved), saved);
+  assert.deepEqual(migrate({}).hosts, []);
+
   const releaseInfo = {
     schemaVersion: 1,
     version: "1.0.0",

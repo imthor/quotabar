@@ -133,28 +133,17 @@ public class QuotaModule extends ReactContextBaseJavaModule {
   }
 
   @ReactMethod
-  public void permissions() {
-    String action =
-        app.getSystemService(AlarmManager.class).canScheduleExactAlarms()
-            ? Settings.ACTION_APPLICATION_DETAILS_SETTINGS
-            : Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM;
-    app.startActivity(
-        new Intent(action, Uri.parse("package:" + app.getPackageName()))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+  public void canScheduleExactAlarms(Promise promise) {
+    promise.resolve(app.getSystemService(AlarmManager.class).canScheduleExactAlarms());
   }
 
   @ReactMethod
-  public void getVersionInfo(Promise promise) {
-    try {
-      PackageInfo self = app.getPackageManager().getPackageInfo(app.getPackageName(), 0);
-      WritableMap map = Arguments.createMap();
-      map.putString("versionName", self.versionName);
-      map.putInt("versionCode", (int) self.getLongVersionCode());
-      map.putString("packageName", app.getPackageName());
-      promise.resolve(map);
-    } catch (Exception e) {
-      promise.reject("E_VERSION", "Could not read installed version.", e);
-    }
+  public void openAlarmSettings() {
+    app.startActivity(
+        new Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.parse("package:" + app.getPackageName()))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
   }
 
   @ReactMethod

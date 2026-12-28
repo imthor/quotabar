@@ -11,8 +11,7 @@
     Antigravity:
       "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z",
   };
-  const DAY = 86400,
-    MAX_AGE = 300; // The collector polls this often, in seconds.
+  const MAX_AGE = 300; // The collector polls this often, in seconds.
   const $ = (s) => document.querySelector(s),
     esc = (s) =>
       String(s)
@@ -52,36 +51,6 @@
     busy = false,
     shown = "";
 
-  const now = () => Math.floor(Date.now() / 1000),
-    plural = (n, word) =>
-      n.toLocaleString() + " " + word + (n === 1 ? "" : "s"),
-    providers = (rows) => [...new Set(rows.map((r) => r.provider))],
-    names = (rows) => new Intl.ListFormat("en").format(providers(rows));
-  function clock(t) {
-    const d = new Date(t * 1000),
-      opts = { hour: "numeric", minute: "2-digit" };
-    if (d.toDateString() !== new Date().toDateString())
-      Object.assign(
-        opts,
-        Math.abs(t - now()) < 6 * DAY
-          ? { weekday: "short" }
-          : { month: "short", day: "numeric" },
-      );
-    return d.toLocaleString([], opts);
-  }
-  function span(seconds) {
-    const m = Math.max(1, Math.ceil(seconds / 60));
-    return m >= 1440
-      ? Math.floor(m / 1440) + "d " + Math.floor((m % 1440) / 60) + "h"
-      : m >= 60
-        ? Math.floor(m / 60) + "h " + (m % 60) + "m"
-        : m + "m";
-  }
-  const percent = (n) => (n > 0 && n < 1 ? 1 : Math.round(n)) + "%";
-  const plain = (pool) => ["codex", "default", "*"].includes(pool);
-  const label = (w) =>
-    ({ 300: "5-hour", 1440: "Daily", 10080: "Weekly" })[w.minutes] || w.label;
-  const passed = (w) => w.reset && w.reset <= now();
   const icon = (path, cls) =>
     `<svg class="${cls}" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="${path}"/></svg>`;
   const logo = (provider) =>
@@ -116,52 +85,6 @@
       )
       .join("")}</div>`;
 
-  function sample(path) {
-    const [name, query] = path.split("?"),
-      t = now(),
-      next = (length) => t - (t % length) + length;
-    const row = (provider, short, weekly) => ({
-      provider,
-      account: "sample",
-      observed: t,
-      status: "ok",
-      windows: [
-        { id: "short", minutes: 300, left: short, reset: next(18000) },
-        { id: "weekly", minutes: 10080, left: weekly, reset: next(7 * DAY) },
-      ]
-        .filter((w) => w.left != null)
-        .map((w) => ({ ...w, pool: "default", label: w.id })),
-    });
-    const data = {
-      snapshot: () => [
-        row("Claude", 76, 70),
-        row("Codex", 0, 46),
-        row("Grok Build", null, 18),
-      ],
-      runs: () =>
-        [
-          ["Claude", "Opus"],
-          ["Codex", "gpt-5-codex"],
-        ].map(([provider, model], i) => ({
-          provider,
-          account: "sample",
-          model,
-          runs: Array.from({ length: 150 }, (_, n) => [
-            Math.floor((t - n * (41000 + i * 9000)) / 900),
-            1 + ((n * 7) % 5),
-          ]).flat(),
-        })),
-      series: () => {
-        const step = +new URLSearchParams(query).get("days") * 1200;
-        return Array.from({ length: 72 }, (_, n) => {
-          const at = t - (71 - n) * step,
-            reset = at - (at % (2 * DAY)) + 2 * DAY;
-          return [at, Math.round(((reset - at) / (2 * DAY)) * 100), reset];
-        });
-      },
-    }[name]();
-    return { schema: 1, host: "Sample device", time: t, data };
-  }
   async function get(h, path) {
     if (h.url === "sample") return sample(path);
     const res = await fetch(h.url + "/api/v1/" + path, {
@@ -178,38 +101,14 @@
   const hostName = (h) =>
     cache[h.url]?.snapshot.host || h.url || "This computer";
 
-  function collect() {
-    const rows = hosts.flatMap((h) =>
-      (cache[h.url]?.snapshot.data || []).map((r) => ({
-        ...r,
-        status: problems[h.url] ? "offline" : r.status,
-      })),
-    );
-    all = mergeBuckets(rows).map((r) => evaluate(r, now()));
+  function update() {
+    all = collect(hosts, cache, problems);
   }
-  const reminder = (r, w) => ({
-    id: w.key,
-    time: w.reset,
-    title: `${r.provider} ${plain(w.pool) ? "" : w.pool + " "}${label(w)} (${r.account})`,
-  });
   // Keep the native app's reminders pointing at each window's next reset.
   function reconcile() {
     if (!native) return;
-    const pending = [];
-    for (const r of all)
-      for (const w of r.windows) {
-        const old = alerts[w.key];
-        if (!old) continue;
-        if (w.reset > now() && w.state !== "unknown") {
-          if (old.time <= now())
-            pending.push({
-              ...old,
-              confirmed: w.observed >= old.time && w.left > 0,
-            });
-          alerts[w.key] = reminder(r, w);
-        }
-        pending.push(alerts[w.key]);
-      }
+    const { reminders, pending } = schedule(alerts, all);
+    Object.assign(alerts, reminders);
     save("alerts", alerts);
     native.postMessage(JSON.stringify(pending));
   }
@@ -234,7 +133,7 @@
     $("#refresh").disabled = false;
     refreshed = now();
     save("cache", cache);
-    collect();
+    update();
     reconcile();
     render();
     loadPage();
@@ -250,15 +149,10 @@
     runsAt = now();
     await Promise.all(
       hosts.map(async (h) => {
-        const events = async () => ({ events: (await get(h, "activity")).data });
-        const totals = async () => ({ runs: (await get(h, "runs")).data });
         try {
-          // Two devices can report the same run, and only full events carry the ID to match them.
-          const source = await (hosts.length > 1 ? events() : totals()).catch(
-            (e) => {
-              if (e.status !== 404) throw e;
-              return events(); // Collector older than v0.1.6.
-            },
+          const source = await fetchRuns(
+            (path) => get(h, path),
+            hosts.length > 1,
           );
           if (hosts.includes(h)) sources[h.url] = source;
         } catch {
@@ -267,39 +161,14 @@
       }),
     );
     if (Object.keys(sources).length) {
-      runs = mergeRuns();
+      runs = mergeRuns(sources);
       save("runs", runs);
     } else runsAt = 0;
     render();
   }
-  function mergeRuns() {
-    const groups = new Map(),
-      seen = new Set();
-    const add = ({ provider, account, model = "" }, slot, n) => {
-      const k = key(provider, account, model);
-      if (!groups.has(k))
-        groups.set(k, { provider, account, model, slots: new Map() });
-      const { slots } = groups.get(k);
-      slots.set(slot, (slots.get(slot) || 0) + n);
-    };
-    for (const s of Object.values(sources)) {
-      for (const r of s.runs || [])
-        for (let i = 0; i < r.runs.length; i += 2)
-          add(r, +r.runs[i], +r.runs[i + 1]);
-      for (const e of s.events || []) {
-        const id = key(e.provider, e.account, e.id);
-        if (!seen.has(id)) add(e, Math.floor(e.time / 900), 1);
-        seen.add(id);
-      }
-    }
-    return [...groups.values()].map(({ slots, ...group }) => ({
-      ...group,
-      runs: [...slots].flat(),
-    }));
-  }
   const seriesKey = (w, days) => key(w.key, days);
   async function loadSeries(at) {
-    const line = lines().find((l) => l.key === at.tool),
+    const line = lines(all).find((l) => l.key === at.tool),
       days = at.range === "day" ? 1 : 7;
     if (!line) return;
     const { r } = line,
@@ -311,17 +180,11 @@
         const k = seriesKey(w, days),
           old = series.get(k);
         if (old && now() - old.at < MAX_AGE) return;
-        const query = new URLSearchParams({
-          provider: r.provider,
-          account: r.account,
-          pool: w.pool,
-          bucket: w.id,
-          days,
-        });
+        const path = seriesPath(r, w, days);
         let error = "";
         const parts = await Promise.all(
           from.map((h) =>
-            get(h, "series?" + query).then(
+            get(h, path).then(
               (x) => x.data,
               (e) => {
                 error =
@@ -341,40 +204,6 @@
     render();
   }
 
-  // One line per tool, or per model pool when a tool reports several.
-  function lines() {
-    return all.flatMap((r) => {
-      const pools = [...new Set(r.windows.map((w) => w.pool))];
-      if (!pools.length) return { r, windows: [], name: "", key: "" };
-      return pools.map((pool, i) => ({
-        r,
-        windows: r.windows.filter((w) => w.pool === pool),
-        name: pools.length > 1 && !plain(pool) ? pool : "",
-        repeat: i > 0,
-        key: key(r.provider, r.account, pool),
-      }));
-    });
-  }
-  function headline() {
-    const out = all.filter((r) => r.state === "waiting"),
-      ready = all.filter((r) => r.state === "ready"),
-      be = (rows) => (providers(rows).length > 1 ? " are " : " is ");
-    if (out.length) {
-      const next = out
-          .filter((r) => isFinite(r.at))
-          .sort((a, b) => a.at - b.at)[0],
-        many = providers(out).length > 1,
-        who = many && out.length === all.length ? "All tools" : names(out);
-      if (!next) return who + be(out) + "out";
-      return many
-        ? `${who} are out. ${next.provider} is back at ${clock(next.at)}.`
-        : `${who} is out until ${clock(next.at)}`;
-    }
-    if (!ready.length) return "No recent data";
-    return ready.length === all.length && providers(ready).length > 1
-      ? "All tools are ready"
-      : names(ready) + be(ready) + "ready";
-  }
   const troubles = () =>
     hosts
       .filter((h) => problems[h.url])
@@ -383,33 +212,15 @@
           `<p class="note">${esc(hostName(h))} ${problems[h.url] === "denied" ? 'rejected its token. <a href="#devices">Open Devices</a>' : "is offline"}</p>`,
       )
       .join("");
-  function note(r) {
-    if (r.status === "unsupported") return "Not supported";
-    if (r.status === "error") return "Last check failed";
-    if (!r.observed)
-      return r.provider === "Claude"
-        ? "Shows after your next Claude Code session"
-        : "No data yet";
-    const age = now() - r.observed;
-    return age > 660 ? `Updated ${span(age)} ago` : "";
-  }
   function cell(w) {
-    const level =
-      passed(w) || w.state === "unknown"
-        ? "old"
-        : w.left <= 0
-          ? "out"
-          : w.left <= 20
-            ? "low"
-            : "";
-    return `<span class="cell ${level}"><span class="label">${esc(label(w))} left</span><strong>${passed(w) ? "–" : percent(w.left)}</strong><span class="bar"><i style="width:${passed(w) ? 0 : +w.left}%"></i></span><small${w.reset ? ` title="${esc(clock(w.reset))}"` : ""}>${passed(w) ? "Reset since last update" : w.reset ? "Resets in " + span(w.reset - now()) : ""}</small></span>`;
+    return `<span class="cell ${level(w)}"><span class="label">${esc(label(w))} left</span><strong>${passed(w) ? "–" : percent(w.left)}</strong><span class="bar"><i style="width:${passed(w) ? 0 : +w.left}%"></i></span><small${w.reset ? ` title="${esc(clock(w.reset))}"` : ""}>${resets(w)}</small></span>`;
   }
   function quotas() {
     if (!all.length)
       return refreshed
         ? `<h1>No quotas yet</h1>${troubles()}`
         : `<h1 class="skeleton">Loading</h1><div class="table">${'<div class="row"></div>'.repeat(4)}</div>`;
-    const list = lines(),
+    const list = lines(all),
       order = { "5-hour": 300, Daily: 1440, Weekly: 10080 },
       minutes = (c) => order[c] || Infinity;
     for (const w of list.flatMap((l) => l.windows))
@@ -437,13 +248,9 @@
         ? `<a class="row" href="${link({ page: "quotas", tool: l.key })}">${inner}${icon("m9 5 7 7-7 7", "chevron")}</a>`
         : `<div class="row">${inner}</div>`;
     });
-    return `<h1>${esc(headline())}</h1>${troubles()}<div class="table" style="--columns:${columns.length || 1}"><div class="head" aria-hidden="true"><span></span>${columns.map((c) => `<span>${esc(c)} left</span>`).join("")}</div>${rows.join("")}</div>`;
+    return `<h1>${esc(headline(all))}</h1>${troubles()}<div class="table" style="--columns:${columns.length || 1}"><div class="head" aria-hidden="true"><span></span>${columns.map((c) => `<span>${esc(c)} left</span>`).join("")}</div>${rows.join("")}</div>`;
   }
 
-  function readout(w) {
-    if (passed(w)) return "Reset since last update";
-    return `${percent(w.left)} left${w.reset ? ", resets in " + span(w.reset - now()) : ""}`;
-  }
   function chart(id, w, data, days, width) {
     const height = 170,
       left = 44,
@@ -453,31 +260,22 @@
       start = end - days * DAY,
       x = (t) => left + ((t - start) / (end - start)) * (width - left - 4),
       y = (n) => top + (1 - n / 100) * (height - top - bottom),
-      points = (data?.points || []).filter((p) => p[0] >= start),
-      gap = days === 1 ? 1800 : 7200,
-      parts = [];
-    for (const p of points) {
-      const part = parts.at(-1);
-      if (part && p[0] - part.at(-1)[0] <= gap) part.push(p);
-      else parts.push([p]);
-    }
-    let ticks = "";
-    const tick = new Date(start * 1000);
-    tick.setHours(0, 0, 0, 0);
-    while (tick / 1000 < end) {
-      const at = x(tick / 1000);
-      if (at > left + 20 && at < width - 24)
-        ticks += `<text x="${at.toFixed(1)}" y="${height - 6}" text-anchor="middle">${tick.toLocaleString([], days === 1 ? { hour: "numeric" } : { weekday: "short" })}</text>`;
-      if (days === 1) tick.setHours(tick.getHours() + 6);
-      else tick.setDate(tick.getDate() + 1);
-    }
+      points = (data?.points || []).filter((p) => p[0] >= start);
+    const names = ticks(start, days)
+      .map(([t, text]) => [x(t), text])
+      .filter(([at]) => at > left + 20 && at < width - 24)
+      .map(
+        ([at, text]) =>
+          `<text x="${at.toFixed(1)}" y="${height - 6}" text-anchor="middle">${text}</text>`,
+      )
+      .join("");
     const grid = [0, 50, 100]
       .map(
         (n) =>
           `<line x1="${left}" x2="${width}" y1="${y(n)}" y2="${y(n)}"/><text x="${left - 8}" y="${y(n) + 4}" text-anchor="end">${n}%</text>`,
       )
       .join("");
-    const marks = parts
+    const marks = split(points, days)
       .map((part) =>
         part.length > 1
           ? `<polyline points="${part.map((p) => x(p[0]).toFixed(1) + "," + y(p[1]).toFixed(1)).join(" ")}"/>`
@@ -485,13 +283,14 @@
       )
       .join("");
     charts.set(id, { points, x, y, rest: readout(w) });
-    return `<svg class="chart" id="${id}" width="${width}" height="${height}" role="img" aria-label="${esc(label(w))} quota left over the last ${days === 1 ? "24 hours" : "7 days"}">${grid}${ticks}${marks}<g class="cursor" visibility="hidden"><line y1="${top}" y2="${y(0)}"/><rect width="8" height="8"/></g></svg>`;
+    return `<svg class="chart" id="${id}" width="${width}" height="${height}" role="img" aria-label="${esc(label(w))} quota left over the last ${days === 1 ? "24 hours" : "7 days"}">${grid}${names}${marks}<g class="cursor" visibility="hidden"><line y1="${top}" y2="${y(0)}"/><rect width="8" height="8"/></g></svg>`;
   }
   function tool(l, at) {
     const day = at.range === "day",
       days = day ? 1 : 7,
       view = $("#view"),
-      width = view.clientWidth - 2 * parseFloat(getComputedStyle(view).paddingLeft);
+      width =
+        view.clientWidth - 2 * parseFloat(getComputedStyle(view).paddingLeft);
     charts.clear();
     const sections = l.windows.map((w, i) => {
       const data = series.get(seriesKey(w, days)),
@@ -513,42 +312,11 @@
     )}</div>${sections.join("")}`;
   }
 
-  const local = (d) =>
-    [d.getFullYear(), d.getMonth() + 1, d.getDate()]
-      .map((n) => String(n).padStart(2, "0"))
-      .join("-");
-  const monthDay = (d) =>
-    d.toLocaleDateString([], { month: "short", day: "numeric" });
   function activity(at) {
     const year = at.range === "year",
       weeks = year ? 53 : 12,
-      today = new Date(),
-      first = new Date(
-        today.getFullYear(),
-        today.getMonth(),
-        today.getDate() - today.getDay() - (weeks - 1) * 7,
-      ),
-      byDay = {},
-      hours = Array(24).fill(0),
-      models = new Map(),
+      { total, days, hours, models } = usage(runs, { ...at, weeks }),
       tools = new Map((runs || []).map((r) => [account(r), r]));
-    let total = 0;
-    for (const r of runs || []) {
-      if (at.tool && at.tool !== account(r)) continue;
-      const m = key(r.provider, r.model);
-      for (let i = 0; i < r.runs.length; i += 2) {
-        const d = new Date(r.runs[i] * 900000),
-          n = r.runs[i + 1];
-        if (d < first) continue;
-        const k = local(d);
-        total += n;
-        byDay[k] = (byDay[k] || 0) + n;
-        if (at.day && at.day !== k) continue;
-        hours[d.getHours()] += n;
-        if (r.model)
-          models.set(m, { ...r, count: (models.get(m)?.count || 0) + n });
-      }
-    }
     if (runs && !total && !at.tool)
       return `<h1>No runs yet</h1><p class="note">See when you use each tool and which models you use most. Run <code>quotabar setup</code> to start recording.</p>`;
 
@@ -561,38 +329,20 @@
       tools.size > 1
         ? `<select id="tool" aria-label="Tool"><option value="">All tools</option>${[...tools].map(option).join("")}</select>`
         : "";
-    // Compare with a busy day rather than the busiest, so one outlier does not fade the rest.
-    const counts = Object.values(byDay).sort((a, b) => a - b),
-      high = counts[Math.floor(counts.length * 0.95)] || 1;
-    let cells = "",
-      months = "",
-      month = -1;
-    for (let i = 0; i < weeks * 7; i++) {
-      const d = new Date(first);
-      d.setDate(d.getDate() + i);
-      if (d > today) break;
-      if (i % 7 === 0 && d.getMonth() !== month) {
-        // A month that is nearly over in the first column has no room for its name.
-        if (i || d.getDate() < 15)
-          months += `<span style="grid-column:${i / 7 + 1}">${d.toLocaleString([], { month: "short" })}</span>`;
-        month = d.getMonth();
-      }
-      const k = local(d),
-        n = byDay[k] || 0,
-        on = at.day === k,
-        text = `${plural(n, "run")} on ${monthDay(d)}`;
-      cells += `<a href="${link({ ...at, day: on ? "" : k })}" class="l${n && Math.min(4, Math.ceil((4 * n) / high))}"${on ? ' aria-current="true"' : ""} title="${text}" aria-label="${text}"></a>`;
-    }
+    const months = monthNames(days)
+      .map(([i, text]) => `<span style="grid-column:${i + 1}">${text}</span>`)
+      .join("");
+    const cells = days
+      .map(({ key: k, shade, text }) => {
+        const on = at.day === k;
+        return `<a href="${link({ ...at, day: on ? "" : k })}" class="l${shade}"${on ? ' aria-current="true"' : ""} title="${text}" aria-label="${text}"></a>`;
+      })
+      .join("");
     const most = Math.max(1, ...hours),
-      hour = (h) =>
-        new Date(2000, 0, 1, h).toLocaleString([], { hour: "numeric" }),
-      ranked = [...models.values()].sort(
-        (a, b) => b.count - a.count || a.model.localeCompare(b.model),
-      ),
-      visible = at.models ? ranked : ranked.slice(0, 6),
+      visible = at.models ? models : models.slice(0, 6),
       on = at.day ? " on " + monthDay(new Date(at.day + "T00:00")) : "";
-    const byModel = ranked.length
-      ? `<section><h2>By model${esc(on)}</h2><ul class="models">${visible.map((m) => `<li>${logo(m.provider)}<span>${esc(m.model)}</span><span>${plural(m.count, "run")}</span></li>`).join("")}</ul>${ranked.length > visible.length ? `<a href="${link({ ...at, models: "all" })}">Show ${ranked.length - visible.length} more</a>` : ""}</section>`
+    const byModel = models.length
+      ? `<section><h2>By model${esc(on)}</h2><ul class="models">${visible.map((m) => `<li>${logo(m.provider)}<span>${esc(m.model)}</span><span>${plural(m.count, "run")}</span></li>`).join("")}</ul>${models.length > visible.length ? `<a href="${link({ ...at, models: "all" })}">Show ${models.length - visible.length} more</a>` : ""}</section>`
       : "";
     return `<div class="title"><h1>${runs ? `${plural(total, "run")} in the last ${year ? "year" : "12 weeks"}` : "Loading runs"}</h1><div class="controls">${filter}${ranges(
       [
@@ -602,9 +352,11 @@
     )}</div></div><div class="activity${year ? " year" : ""}"><section class="days"><div class="months">${months}</div><div class="cells">${cells}</div></section><section class="hours"><div class="title"><h2>By hour${esc(on)}</h2>${at.day ? `<a href="${link({ ...at, day: "" })}">Show all days</a>` : ""}</div><div class="bars">${hours
       .map(
         (n, h) =>
-          `<span title="${plural(n, "run")} at ${hour(h)}"><i style="height:${(n / most) * 100}%"></i></span>`,
+          `<span title="${plural(n, "run")} at ${hourName(h)}"><i style="height:${(n / most) * 100}%"></i></span>`,
       )
-      .join("")}</div><div class="axis">${[0, 6, 12, 18].map((h) => `<small>${hour(h)}</small>`).join("")}</div></section></div>${byModel}`;
+      .join(
+        "",
+      )}</div><div class="axis">${[0, 6, 12, 18].map((h) => `<small>${hourName(h)}</small>`).join("")}</div></section></div>${byModel}`;
   }
 
   function devices() {
@@ -633,7 +385,7 @@
           .join("")
       : "";
     $("#refresh").hidden = !hosts.length;
-    const line = at.tool && lines().find((l) => l.key === at.tool);
+    const line = at.tool && lines(all).find((l) => l.key === at.tool);
     const html =
       at.page === "devices"
         ? devices()
@@ -681,12 +433,12 @@
     } else if (b.dataset.remove) {
       const [h] = hosts.splice(+b.dataset.remove, 1);
       for (const map of [cache, problems, sources]) delete map[h.url];
-      runs = Object.keys(sources).length ? mergeRuns() : null;
+      runs = Object.keys(sources).length ? mergeRuns(sources) : null;
       runsAt = 0;
       save("hosts", hosts);
       save("cache", cache);
       save("runs", runs);
-      collect();
+      update();
       const keys = new Set(all.flatMap((r) => r.windows.map((w) => w.key)));
       for (const id of Object.keys(alerts))
         if (!keys.has(id)) delete alerts[id];
@@ -751,7 +503,7 @@
     hosts.push(h);
     save("hosts", hosts);
     runsAt = 0;
-    collect();
+    update();
     location.hash = "quotas";
     render();
     refresh();
@@ -794,14 +546,14 @@
   });
   setInterval(() => {
     if (document.hidden) return;
-    collect();
+    update();
     render();
   }, 30000);
   setInterval(() => {
     // The native app refreshes in the background too, to move its reminders.
     if (native || !document.hidden) refresh();
   }, MAX_AGE * 1000);
-  collect();
+  update();
   render();
   refresh();
   if (!native && "serviceWorker" in navigator)

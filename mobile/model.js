@@ -80,52 +80,376 @@ function evaluate(r, t) {
     at: Math.min(...states.map((s) => s.at)),
   };
 }
-function summary(rows) {
-  if (!rows.length) return "unknown";
-  if (rows.every((r) => r.state === "waiting")) return "blocked";
-  if (rows.some((r) => r.state === "waiting")) return "waiting";
-  return rows.every((r) => r.state === "ready") ? "ready" : "unknown";
+
+const DAY = 86400;
+const now = () => Math.floor(Date.now() / 1000);
+const plural = (n, word) =>
+  n.toLocaleString() + " " + word + (n === 1 ? "" : "s");
+const providers = (rows) => [...new Set(rows.map((r) => r.provider))];
+// Android's JavaScript engine has no Intl.ListFormat.
+function names(rows) {
+  const all = providers(rows),
+    last = all.pop();
+  if (!all.length) return last || "";
+  return all.join(", ") + (all.length > 1 ? "," : "") + " and " + last;
 }
-function burn(points) {
-  let total = null;
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1],
-      b = points[i];
-    if (a.reset && a.reset === b.reset && b.time < a.reset)
-      total = (total || 0) + Math.max(0, a.left - b.left);
-  }
-  return total;
+function clock(t) {
+  const d = new Date(t * 1000),
+    opts = { hour: "numeric", minute: "2-digit" };
+  if (d.toDateString() !== new Date().toDateString())
+    Object.assign(
+      opts,
+      Math.abs(t - now()) < 6 * DAY
+        ? { weekday: "short" }
+        : { month: "short", day: "numeric" },
+    );
+  return d.toLocaleString([], opts);
 }
-function topModels(events) {
-  const counts = new Map();
-  let total = 0;
-  for (const e of events) {
-    const model = typeof e.model === "string" ? e.model.trim() : "";
-    if (!model) continue;
-    const provider = typeof e.provider === "string" ? e.provider : "";
-    const k = key(provider, model);
-    const prev = counts.get(k);
-    counts.set(k, {
-      provider,
-      model,
-      count: (prev ? prev.count : 0) + 1,
-    });
-    total++;
-  }
-  return [...counts.values()]
-    .sort((a, b) => b.count - a.count || a.model.localeCompare(b.model))
-    .map((m) => ({
-      ...m,
-      pct: total ? Math.round((m.count * 100) / total) : 0,
+function span(seconds) {
+  const m = Math.max(1, Math.ceil(seconds / 60));
+  return m >= 1440
+    ? Math.floor(m / 1440) + "d " + Math.floor((m % 1440) / 60) + "h"
+    : m >= 60
+      ? Math.floor(m / 60) + "h " + (m % 60) + "m"
+      : m + "m";
+}
+const percent = (n) => (n > 0 && n < 1 ? 1 : Math.round(n)) + "%";
+const plain = (pool) => ["codex", "default", "*"].includes(pool);
+const label = (w) =>
+  ({ 300: "5-hour", 1440: "Daily", 10080: "Weekly" })[w.minutes] || w.label;
+const passed = (w) => !!w.reset && w.reset <= now();
+const level = (w) =>
+  passed(w) || w.state === "unknown"
+    ? "old"
+    : w.left <= 0
+      ? "out"
+      : w.left <= 20
+        ? "low"
+        : "";
+const resets = (w) =>
+  passed(w)
+    ? "Reset since last update"
+    : w.reset
+      ? "Resets in " + span(w.reset - now())
+      : "";
+function readout(w) {
+  if (passed(w)) return "Reset since last update";
+  return (
+    percent(w.left) +
+    " left" +
+    (w.reset ? ", resets in " + span(w.reset - now()) : "")
+  );
+}
+
+// Every tool on every device, from the last snapshot of each.
+function collect(hosts, cache, problems) {
+  const rows = hosts.flatMap((h) =>
+    (cache[h.url]?.snapshot.data || []).map((r) => ({
+      ...r,
+      status: problems[h.url] ? "offline" : r.status,
+    })),
+  );
+  return mergeBuckets(rows).map((r) => evaluate(r, now()));
+}
+// One line per tool, or per model pool when a tool reports several.
+function lines(rows) {
+  return rows.flatMap((r) => {
+    const pools = [...new Set(r.windows.map((w) => w.pool))];
+    if (!pools.length) return { r, windows: [], name: "", key: "" };
+    return pools.map((pool, i) => ({
+      r,
+      windows: r.windows.filter((w) => w.pool === pool),
+      name: pools.length > 1 && !plain(pool) ? pool : "",
+      repeat: i > 0,
+      key: key(r.provider, r.account, pool),
     }));
+  });
 }
+function headline(rows) {
+  const out = rows.filter((r) => r.state === "waiting"),
+    ready = rows.filter((r) => r.state === "ready"),
+    be = (some) => (providers(some).length > 1 ? " are " : " is ");
+  if (out.length) {
+    const next = out
+        .filter((r) => isFinite(r.at))
+        .sort((a, b) => a.at - b.at)[0],
+      many = providers(out).length > 1,
+      who = many && out.length === rows.length ? "All tools" : names(out);
+    if (!next) return who + be(out) + "out";
+    return many
+      ? `${who} are out. ${next.provider} is back at ${clock(next.at)}.`
+      : `${who} is out until ${clock(next.at)}`;
+  }
+  if (!ready.length) return "No recent data";
+  return ready.length === rows.length && providers(ready).length > 1
+    ? "All tools are ready"
+    : names(ready) + be(ready) + "ready";
+}
+function note(r) {
+  if (r.status === "unsupported") return "Not supported";
+  if (r.status === "error") return "Last check failed";
+  if (!r.observed)
+    return r.provider === "Claude"
+      ? "Shows after your next Claude Code session"
+      : "No data yet";
+  const age = now() - r.observed;
+  return age > 660 ? `Updated ${span(age)} ago` : "";
+}
+// Move each reminder to its window's next reset, and list the alarms to set.
+function schedule(selected, rows) {
+  const reminders = { ...selected },
+    due = [];
+  for (const r of rows)
+    for (const w of r.windows) {
+      const old = selected[w.key];
+      if (!old || w.state === "unknown" || !(w.reset > now())) continue;
+      if (old.time <= now())
+        due.push({ ...old, confirmed: w.observed >= old.time && w.left > 0 });
+      reminders[w.key] = reminder(r, w);
+    }
+  return { reminders, pending: [...due, ...Object.values(reminders)] };
+}
+const reminder = (r, w) => ({
+  id: w.key,
+  time: w.reset,
+  title: `${r.provider} ${plain(w.pool) ? "" : w.pool + " "}${label(w)} (${r.account})`,
+});
+
+const seriesPath = (r, w, days) =>
+  "series?" +
+  Object.entries({
+    provider: r.provider,
+    account: r.account,
+    pool: w.pool,
+    bucket: w.id,
+    days,
+  })
+    .map(([k, v]) => k + "=" + encodeURIComponent(v))
+    .join("&");
+// Lines break where the device was off, so split the points at those gaps.
+function split(points, days) {
+  const gap = days === 1 ? 1800 : 7200,
+    parts = [];
+  for (const p of points) {
+    const part = parts[parts.length - 1];
+    if (part && p[0] - part[part.length - 1][0] <= gap) part.push(p);
+    else parts.push([p]);
+  }
+  return parts;
+}
+function ticks(start, days) {
+  const list = [],
+    end = start + days * DAY,
+    tick = new Date(start * 1000);
+  tick.setHours(0, 0, 0, 0);
+  while (tick / 1000 < end) {
+    if (tick / 1000 >= start)
+      list.push([
+        tick / 1000,
+        tick.toLocaleString(
+          [],
+          days === 1 ? { hour: "numeric" } : { weekday: "short" },
+        ),
+      ]);
+    if (days === 1) tick.setHours(tick.getHours() + 6);
+    else tick.setDate(tick.getDate() + 1);
+  }
+  return list;
+}
+
+async function fetchRuns(get, several) {
+  const events = async () => ({ events: (await get("activity")).data });
+  // Two devices can report the same run, and only full events carry the ID to match them.
+  if (several) return events();
+  try {
+    return { runs: (await get("runs")).data };
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    return events(); // Collector older than v0.1.6.
+  }
+}
+function mergeRuns(sources) {
+  const groups = new Map(),
+    seen = new Set();
+  const add = ({ provider, account, model = "" }, slot, n) => {
+    const k = key(provider, account, model);
+    if (!groups.has(k))
+      groups.set(k, { provider, account, model, slots: new Map() });
+    const { slots } = groups.get(k);
+    slots.set(slot, (slots.get(slot) || 0) + n);
+  };
+  for (const s of Object.values(sources)) {
+    for (const r of s.runs || [])
+      for (let i = 0; i < r.runs.length; i += 2)
+        add(r, +r.runs[i], +r.runs[i + 1]);
+    for (const e of s.events || []) {
+      const id = key(e.provider, e.account, e.id);
+      if (!seen.has(id)) add(e, Math.floor(e.time / 900), 1);
+      seen.add(id);
+    }
+  }
+  return [...groups.values()].map(({ slots, ...group }) => ({
+    ...group,
+    runs: [...slots].flat(),
+  }));
+}
+const local = (d) =>
+  [d.getFullYear(), d.getMonth() + 1, d.getDate()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join("-");
+const monthDay = (d) =>
+  d.toLocaleDateString([], { month: "short", day: "numeric" });
+const hourName = (h) =>
+  new Date(2000, 0, 1, h).toLocaleString([], { hour: "numeric" });
+// Totals for the calendar, which starts on a Sunday, and for one day or all of them.
+function usage(runs, { weeks, tool, day }) {
+  const today = new Date(),
+    first = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - today.getDay() - (weeks - 1) * 7,
+    ),
+    byDay = {},
+    hours = Array(24).fill(0),
+    models = new Map();
+  let total = 0;
+  for (const r of runs || []) {
+    if (tool && tool !== account(r)) continue;
+    const m = key(r.provider, r.model);
+    for (let i = 0; i < r.runs.length; i += 2) {
+      const d = new Date(r.runs[i] * 900000),
+        n = r.runs[i + 1];
+      if (d < first) continue;
+      const k = local(d);
+      total += n;
+      byDay[k] = (byDay[k] || 0) + n;
+      if (day && day !== k) continue;
+      hours[d.getHours()] += n;
+      if (r.model)
+        models.set(m, { ...r, count: (models.get(m)?.count || 0) + n });
+    }
+  }
+  // Compare with a busy day rather than the busiest, so one outlier does not fade the rest.
+  const counts = Object.values(byDay).sort((a, b) => a - b),
+    high = counts[Math.floor(counts.length * 0.95)] || 1,
+    days = [];
+  for (let i = 0; i < weeks * 7; i++) {
+    const d = new Date(first);
+    d.setDate(d.getDate() + i);
+    if (d > today) break;
+    const k = local(d),
+      n = byDay[k] || 0;
+    days.push({
+      key: k,
+      date: d,
+      shade: n && Math.min(4, Math.ceil((4 * n) / high)),
+      text: `${plural(n, "run")} on ${monthDay(d)}`,
+    });
+  }
+  return {
+    total,
+    days,
+    hours,
+    models: [...models.values()].sort(
+      (a, b) => b.count - a.count || a.model.localeCompare(b.model),
+    ),
+  };
+}
+// The columns where a month's name goes, above the calendar.
+function monthNames(days) {
+  const list = [];
+  let month = -1;
+  for (let i = 0; i < days.length; i += 7) {
+    const { date } = days[i];
+    if (date.getMonth() === month) continue;
+    // A month that is nearly over in the first column has no room for its name.
+    if (i || date.getDate() < 15)
+      list.push([i / 7, date.toLocaleString([], { month: "short" })]);
+    month = date.getMonth();
+  }
+  return list;
+}
+
+function sample(path) {
+  const [name, query] = path.split("?"),
+    t = now(),
+    next = (length) => t - (t % length) + length;
+  const row = (provider, short, weekly) => ({
+    provider,
+    account: "sample",
+    observed: t,
+    status: "ok",
+    windows: [
+      { id: "short", minutes: 300, left: short, reset: next(18000) },
+      { id: "weekly", minutes: 10080, left: weekly, reset: next(7 * DAY) },
+    ]
+      .filter((w) => w.left != null)
+      .map((w) => ({ ...w, pool: "default", label: w.id })),
+  });
+  const data = {
+    snapshot: () => [
+      row("Claude", 76, 70),
+      row("Codex", 0, 46),
+      row("Grok Build", null, 18),
+    ],
+    runs: () =>
+      [
+        ["Claude", "Opus"],
+        ["Codex", "gpt-5-codex"],
+      ].map(([provider, model], i) => ({
+        provider,
+        account: "sample",
+        model,
+        runs: Array.from({ length: 150 }, (_, n) => [
+          Math.floor((t - n * (41000 + i * 9000)) / 900),
+          1 + ((n * 7) % 5),
+        ]).flat(),
+      })),
+    series: () => {
+      const step = +query.match(/days=(\d+)/)[1] * 900;
+      return Array.from({ length: 96 }, (_, n) => {
+        const at = t - (95 - n) * step,
+          reset = at - (at % (2 * DAY)) + 2 * DAY;
+        return [at, Math.round(((reset - at) / (2 * DAY)) * 100), reset];
+      });
+    },
+  }[name]();
+  return { schema: 1, host: "Sample device", time: t, data };
+}
+
 if (typeof module !== "undefined")
   module.exports = {
-    mergeBuckets,
-    latest,
+    DAY,
+    account,
+    clock,
+    collect,
     evaluate,
-    summary,
-    burn,
-    bucket,
-    topModels,
+    fetchRuns,
+    headline,
+    hourName,
+    key,
+    label,
+    latest,
+    level,
+    lines,
+    mergeBuckets,
+    mergeRuns,
+    monthDay,
+    monthNames,
+    names,
+    note,
+    now,
+    passed,
+    percent,
+    plural,
+    readout,
+    reminder,
+    resets,
+    sample,
+    schedule,
+    seriesPath,
+    span,
+    split,
+    ticks,
+    usage,
   };
