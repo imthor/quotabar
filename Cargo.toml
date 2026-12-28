@@ -1,6 +1,6 @@
 [package]
 name = "quotabar"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Private local AI coding tool quota collector, dashboard, and read-only API"
 authors = ["Justin Thomas <admin@imthor.in>"]
