@@ -578,7 +578,8 @@ Usage:
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
   quotabar hook <claude|codex|grok> [dir] Provider hook handler (reads JSON on stdin)
-  quotabar record <provider> <hex-id> [model] Record a completed run event",
+  quotabar record <provider> <hex-id> [model] Record a completed run event
+  quotabar -v, --version               Print CLI version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -593,7 +594,7 @@ fn main() {
     }
     if args
         .first()
-        .is_some_and(|s| matches!(s.as_str(), "-V" | "--version"))
+        .is_some_and(|s| matches!(s.as_str(), "-v" | "-V" | "--version" | "version"))
     {
         println!("quotabar {}", env!("CARGO_PKG_VERSION"));
         return;

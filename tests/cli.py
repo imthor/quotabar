@@ -288,5 +288,6 @@ else:
     # 11. --help and --version work cleanly.
     help_res=subprocess.run([binary,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'quotabar setup' in help_res.stdout and 'quotabar uninstall' in help_res.stdout
-    ver_res=subprocess.run([binary,'--version'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
-    assert ver_res.stdout.startswith('quotabar ')
+    for flag in ['-v','-V','--version','version']:
+        ver_res=subprocess.run([binary,flag],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+        assert ver_res.stdout.startswith('quotabar ')
