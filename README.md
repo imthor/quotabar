@@ -9,12 +9,10 @@ See how much quota you have left in Claude Code, Codex, Grok Build and Antigravi
 ## Install
 
 ```sh
-cargo binstall --git https://github.com/imthor/quotabar quotabar
+cargo install quotabar   # or: cargo binstall quotabar
 quotabar setup
 quotabar status
 ```
-
-To build it yourself, use `cargo install --git https://github.com/imthor/quotabar`.
 
 `quotabar setup` finds the tools you have, creates a config file and starts a background service on macOS, Linux or Windows. Sign in to each tool on that computer first.
 
