@@ -149,20 +149,34 @@ fn detect_accounts() -> BTreeMap<String, String> {
     accounts
 }
 
-fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("Failed to set permissions on {}: {e}", path.display()))?;
-    Ok(())
+/// Replace a file in one step, so an interrupted write cannot leave it half-written. Follows a
+/// symlink to the real file and keeps its permissions unless `private` asks for owner-only.
+fn replace_file(path: &Path, content: &str, private: bool) -> Result<(), String> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = std::ffi::OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(format!(".quotabar-{}", std::process::id()));
+    let temp = target.with_file_name(name);
+    let write = || -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp)?;
+        if let (false, Ok(meta)) = (private, fs::metadata(&target)) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &target)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!("Failed to write {}: {e}", path.display())
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -392,8 +406,7 @@ pub fn configure_claude_status_line(settings_path: &Path, command: &str) -> Resu
     }
     let pretty = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("Failed to serialize {}: {e}", settings_path.display()))?;
-    fs::write(settings_path, pretty + "\n")
-        .map_err(|e| format!("Failed to write {}: {e}", settings_path.display()))?;
+    replace_file(settings_path, &(pretty + "\n"), false)?;
     Ok(format!("configured in {}", settings_path.display()))
 }
 
@@ -410,9 +423,9 @@ pub fn remove_claude_status_line(settings_path: &Path) -> bool {
     if !obj.get("statusLine").is_some_and(is_quotabar_status_line) {
         return false;
     }
-    obj.remove("statusLine");
+    obj.shift_remove("statusLine");
     if let Ok(pretty) = serde_json::to_string_pretty(&root) {
-        if fs::write(settings_path, pretty + "\n").is_ok() {
+        if replace_file(settings_path, &(pretty + "\n"), false).is_ok() {
             return true;
         }
     }
@@ -469,8 +482,7 @@ pub fn configure_stop_hook(
     }
     let pretty = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("Failed to serialize {}: {e}", hooks_path.display()))?;
-    fs::write(hooks_path, pretty + "\n")
-        .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))?;
+    replace_file(hooks_path, &(pretty + "\n"), false)?;
     Ok(format!("configured in {}", hooks_path.display()))
 }
 
@@ -503,11 +515,11 @@ pub fn remove_stop_hook(hooks_path: &Path, markers: &[&str]) -> bool {
         return false;
     }
     if stop.is_empty() {
-        hooks.remove("Stop");
+        hooks.shift_remove("Stop");
     }
     if hooks.is_empty() {
         if let Some(obj) = root.as_object_mut() {
-            obj.remove("hooks");
+            obj.shift_remove("hooks");
         }
     }
     // Setup names Grok's file after QuotaBar, so nothing else needs it once empty.
@@ -517,7 +529,7 @@ pub fn remove_stop_hook(hooks_path: &Path, markers: &[&str]) -> bool {
         return fs::remove_file(hooks_path).is_ok();
     }
     serde_json::to_string_pretty(&root)
-        .is_ok_and(|pretty| fs::write(hooks_path, pretty + "\n").is_ok())
+        .is_ok_and(|pretty| replace_file(hooks_path, &(pretty + "\n"), false).is_ok())
 }
 
 #[cfg(target_os = "macos")]
@@ -836,7 +848,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
                 val["accounts"] = json!(accounts);
                 let pretty = serde_json::to_string_pretty(&val)
                     .map_err(|e| format!("Failed to serialize config: {e}"))?;
-                write_private_file(&config_path, &(pretty + "\n"))?;
+                replace_file(&config_path, &(pretty + "\n"), true)?;
                 println!("Updated providers in {}", config_path.display());
             }
         }
@@ -896,7 +908,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
         });
         let pretty = serde_json::to_string_pretty(&cfg)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
-        write_private_file(&config_path, &(pretty + "\n"))?;
+        replace_file(&config_path, &(pretty + "\n"), true)?;
         println!("Created config: {}", config_path.display());
     }
 
@@ -1427,6 +1439,40 @@ mod tests {
         configure_stop_hook(&grok, "quotabar hook grok", GROK_HOOK).unwrap();
         assert!(remove_stop_hook(&grok, GROK_HOOK));
         assert!(!grok.exists());
+
+        // Edits keep key order, permissions and symlinks, and leave no temporary files.
+        let real = dir.join("real.json");
+        let ordered = "{\n  \"zeta\": 1,\n  \"alpha\": 2,\n  \"mid\": 3\n}\n";
+        fs::write(&real, ordered).unwrap();
+        #[cfg(unix)]
+        let edited = {
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let edited = real.clone();
+        configure_claude_status_line(&edited, "quotabar hook claude").unwrap();
+        assert!(fs::read_to_string(&real).unwrap().contains("statusLine"));
+        assert!(remove_claude_status_line(&edited));
+        assert_eq!(fs::read_to_string(&real).unwrap(), ordered);
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&edited).unwrap().is_symlink());
+            assert_eq!(fs::metadata(&real).unwrap().mode() & 0o777, 0o640);
+        }
+        replace_file(&dir.join("private.json"), "{}", true).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(dir.join("private.json")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(!fs::read_dir(&dir).unwrap().any(|f| f
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".quotabar-")));
 
         // An unrelated config.json is not mistaken for ours.
         let other = dir.join("config.json");

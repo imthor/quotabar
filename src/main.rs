@@ -519,7 +519,8 @@ fn grok_hook(directory: &std::path::Path) -> Option<()> {
     let conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
     record_run(&conn, "Grok Build", alias, now(), &id, &model)
 }
-// Deserialize only rate_limits, optional model, and opaque session/turn ID from Claude Code JSON.
+// Deserialize only rate_limits, optional model, and the opaque prompt ID from Claude Code JSON.
+// The status line redraws many times per prompt, so the prompt ID makes each prompt one run.
 fn claude_status(directory: &std::path::Path) -> Option<String> {
     use std::io::Read;
     #[derive(Deserialize)]
@@ -529,9 +530,7 @@ fn claude_status(directory: &std::path::Path) -> Option<String> {
         #[serde(default)]
         model: Value,
         #[serde(default)]
-        session_id: String,
-        #[serde(default)]
-        turn_id: String,
+        prompt_id: String,
     }
     let payload: Payload =
         serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
@@ -541,8 +540,7 @@ fn claude_status(directory: &std::path::Path) -> Option<String> {
         adapters::parse("Claude", &json!({"rate_limits": payload.rate_limits}))
     };
     let model = extract_model(&payload.model);
-    let event_id =
-        normalize_hex_id(&payload.turn_id).or_else(|| normalize_hex_id(&payload.session_id));
+    let event_id = normalize_hex_id(&payload.prompt_id);
     if rows.is_none() && (event_id.is_none() || model.is_empty()) {
         return None;
     }
@@ -773,6 +771,36 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)]) -> String {
     }
     out
 }
+const RECORD_USAGE: &str = "Usage: quotabar record <provider> <hex-id> [model]";
+fn check_record(args: &[String], cfg: &Config) -> Result<(), String> {
+    let (2..=3, Some(provider), Some(id)) = (args.len(), args.first(), args.get(1)) else {
+        return Err(RECORD_USAGE.into());
+    };
+    if !cfg.accounts.contains_key(provider) {
+        let known: Vec<_> = cfg.accounts.keys().map(String::as_str).collect();
+        return Err(format!(
+            "Unknown provider: {provider} (configured: {})",
+            known.join(", ")
+        ));
+    }
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Invalid run ID: {id} (expected 32 hex digits)"));
+    }
+    Ok(())
+}
+fn parse_config(raw: &str) -> Result<Config, String> {
+    let c: Config = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if c.clients.is_empty() {
+        return Err("`clients` needs at least one token".into());
+    }
+    if c.clients
+        .iter()
+        .any(|s| s.len() < 32 || s.starts_with("REPLACE"))
+    {
+        return Err("every token in `clients` must be random and at least 32 characters".into());
+    }
+    Ok(c)
+}
 fn print_help() {
     println!(
         "quotabar {} - Private local AI coding tool quota collector
@@ -904,6 +932,14 @@ fn main() {
         println!("Usage: quotabar token [client-index]\n\nPrint a configured bearer token (default client #0) for the local web dashboard or API.");
         return;
     }
+    if args.first().is_some_and(|s| s == "record")
+        && args
+            .get(1)
+            .is_some_and(|s| matches!(s.as_str(), "-h" | "--help"))
+    {
+        println!("{RECORD_USAGE}\n\nRecord a completed run once. Use a configured provider name and a new random 32-digit hex ID per run.");
+        return;
+    }
     let mut status_json = false;
     let mut status_live = false;
     if args.first().is_some_and(|s| s == "status") {
@@ -943,14 +979,10 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let c: Config = serde_json::from_str(&raw).expect("Invalid config");
-        assert!(
-            !c.clients.is_empty()
-                && c.clients
-                    .iter()
-                    .all(|s| s.len() >= 32 && !s.starts_with("REPLACE"))
-        );
-        c
+        parse_config(&raw).unwrap_or_else(|err| {
+            eprintln!("quotabar: invalid config {}: {err}", config_path.display());
+            std::process::exit(1);
+        })
     };
     if args.first().is_some_and(|s| s == "token") {
         if args.len() > 2 {
@@ -1040,6 +1072,12 @@ fn main() {
         println!("Scan in QuotaBar -> Devices -> Scan QR code. Keep this terminal private.");
         return;
     }
+    if args.first().is_some_and(|s| s == "record") {
+        if let Err(err) = check_record(&args[1..], &cfg) {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    }
     let db_path = data_dir.join("quota.db");
     let c = db(&db_path);
     if args.first().is_some_and(|s| s == "status") {
@@ -1074,15 +1112,15 @@ fn main() {
         return;
     }
     if args.first().is_some_and(|s| s == "record") {
-        let p = &args[1];
-        let id = &args[2];
+        let (p, id) = (&args[1], &args[2]);
         let model = args.get(3).map(|s| sanitize_model(s)).unwrap_or_default();
-        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-        c.execute(
+        if let Err(err) = c.execute(
             "INSERT OR IGNORE INTO events(p,a,t,id,model) VALUES(?,?,?,?,?)",
             params![p, cfg.accounts[p], now(), id, model],
-        )
-        .unwrap();
+        ) {
+            eprintln!("quotabar: failed to record run: {err}");
+            std::process::exit(1);
+        }
         return;
     }
     let address = ("127.0.0.1", cfg.port);
@@ -1324,6 +1362,31 @@ mod tests {
     fn query_values_are_decoded() {
         assert_eq!(percent_decode("Grok%20Build+x%2B%zz%"), "Grok Build x+%zz%");
         assert_eq!(percent_decode("%C3%A9é%é"), "éé%é");
+    }
+    #[test]
+    fn config_and_record_errors_are_explained() {
+        let error = |raw: &str| parse_config(raw).err().unwrap();
+        assert!(error("{").contains("EOF"));
+        assert!(error(r#"{"host":"h","port":1,"clients":[],"accounts":{}}"#).contains("clients"));
+        assert!(
+            error(r#"{"host":"h","port":1,"clients":["REPLACE_WITH_UNIQUE_RANDOM_PHONE_TOKEN"],"accounts":{}}"#)
+                .contains("random")
+        );
+        let check = |args: &[&str]| {
+            check_record(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &lab(),
+            )
+        };
+        let id = "a".repeat(32);
+        assert!(check(&["Claude", &id]).is_ok());
+        assert!(check(&["Claude", &id, "Opus"]).is_ok());
+        assert_eq!(check(&[]).unwrap_err(), RECORD_USAGE);
+        assert_eq!(check(&["Claude"]).unwrap_err(), RECORD_USAGE);
+        assert!(check(&["Nope", &id])
+            .unwrap_err()
+            .contains("Claude, Grok Build"));
+        assert!(check(&["Claude", "xyz"]).unwrap_err().contains("32 hex"));
     }
     #[test]
     fn codex() {

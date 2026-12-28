@@ -38,7 +38,8 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
             seven_day=dict(used_percentage=30.0,resets_at='2026-06-08T00:00:00Z'),
         ),
         model=dict(id='claude-opus-4-6',display_name='Opus'),
-        session_id='c'*32,
+        session_id='e'*32,
+        prompt_id='c'*32,
         workspace='discard_this_fixture',
         transcript_path='discard_this_fixture',
     ))
@@ -160,7 +161,7 @@ else:
         h=subprocess.run([binary,sub,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
         assert f'Usage: quotabar {sub}' in h.stdout
     assert not data_dir.exists()
-    for bad in [['setup','--bogus'],['uninstall','--purg'],['status','--bogus'],['unknown-cmd']]:
+    for bad in [['record'],['setup','--bogus'],['uninstall','--purg'],['status','--bogus'],['unknown-cmd']]:
         res=subprocess.run([binary,*bad],cwd=empty_cwd,env=env,text=True,capture_output=True)
         assert res.returncode!=0, bad
 
@@ -202,6 +203,16 @@ else:
         assert str(data_dir) in unit.read_text()
         assert 'systemctl --user enable quotabar.service' in log_file.read_text()
         assert 'systemctl --user restart quotabar.service' in log_file.read_text()
+
+    # 2b. Mistakes are explained, not a crash.
+    for bad,said in [(['record'],'Usage: quotabar record'),(['record','Nope','1'*32],'Unknown provider'),(['record','Codex','zz'],'32 hex digits')]:
+        res=subprocess.run([binary,*bad],cwd=empty_cwd,env=env,text=True,capture_output=True)
+        assert res.returncode==2 and said in res.stderr,res
+    good=cfg_path.read_text()
+    cfg_path.write_text('{"host":')
+    broken=subprocess.run([binary,'status'],cwd=empty_cwd,env=env,text=True,capture_output=True)
+    assert broken.returncode==1 and 'invalid config' in broken.stderr and 'panicked' not in broken.stderr
+    cfg_path.write_text(good)
 
     # 3. Out-of-range client index fails BEFORE mutating Tailscale Serve.
     bad_idx=subprocess.run([binary,'pair','99'],cwd=empty_cwd,env=env,text=True,capture_output=True)
