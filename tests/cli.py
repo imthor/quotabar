@@ -84,11 +84,9 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
     assert 'x'*48 not in pair.stdout
     # Exercise quotabar status (human-readable, --json, and --live).
     st_text=subprocess.run([binary,'status'],cwd=root,text=True,capture_output=True,check=True)
-    assert 'QuotaBar · Lab' in st_text.stdout
-    assert 'Codex (work)' in st_text.stdout and 'Claude (work)' in st_text.stdout
-    assert 'Grok Build (work)' in st_text.stdout and '█' in st_text.stdout
-    assert 'Top models (30d)' in st_text.stdout
-    assert 'Opus (Claude)' in st_text.stdout and 'gpt-5-codex (Codex)' in st_text.stdout and 'grok-4 (Grok Build)' in st_text.stdout
+    for text in ['Codex','Claude','Grok Build','━','Models used in the last 30 days','Opus','gpt-5-codex','grok-4']:
+        assert text in st_text.stdout,(text,st_text.stdout)
+    assert '\x1b' not in st_text.stdout
     st_json=json.loads(subprocess.run([binary,'status','--json'],cwd=root,text=True,capture_output=True,check=True).stdout)
     assert st_json['host']=='Lab' and len(st_json['data'])==4
     st_live=subprocess.run([binary,'status','--live','--json'],cwd=root,env={**os.environ,'PATH':directory},text=True,capture_output=True,check=True)
@@ -267,8 +265,8 @@ else:
     other_cwd=base/'other'
     other_cwd.mkdir()
     (other_cwd/'config.json').write_text('{"name":"someone else","port":3000}')
-    other_status=subprocess.run([binary,'status'],cwd=other_cwd,env=env,text=True,capture_output=True,check=True)
-    assert 'QuotaBar · TestBox' in other_status.stdout
+    other_status=subprocess.run([binary,'status','--json'],cwd=other_cwd,env=env,text=True,capture_output=True,check=True)
+    assert json.loads(other_status.stdout)['host']=='TestBox'
     subprocess.run([binary,'hook','codex'],cwd=other_cwd,env=env,input=json.dumps(dict(hook_event_name='Stop',turn_id='3'*32)),text=True,capture_output=True,check=True)
     with sqlite3.connect(data_dir/'quota.db') as db:
         assert db.execute('SELECT COUNT(*) FROM events WHERE id=?',('3'*32,)).fetchone()==(1,)

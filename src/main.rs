@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
+    io::IsTerminal as _,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -593,21 +594,6 @@ fn format_countdown(secs: i64) -> String {
         format!("{secs}s")
     }
 }
-fn format_age(now_ts: i64, observed: i64) -> String {
-    if observed <= 0 {
-        return String::new();
-    }
-    let diff = (now_ts - observed).max(0);
-    if diff < 60 {
-        "just now".into()
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86400 {
-        format!("{}h ago", diff / 3600)
-    } else {
-        format!("{}d ago", diff / 86400)
-    }
-}
 fn query_top_models(c: &Connection, days: i64) -> Vec<(String, String, i64)> {
     let cutoff = now() - days * 86400;
     let Ok(mut q) = c.prepare(
@@ -628,148 +614,306 @@ fn query_top_models(c: &Connection, days: i64) -> Vec<(String, String, i64)> {
     .flatten()
     .collect()
 }
-fn format_status(snap: &Value, top_models: &[(String, String, i64)]) -> String {
-    let host = snap["host"].as_str().unwrap_or("QuotaBar");
-    let now_ts = snap["time"].as_i64().unwrap_or_else(now);
-    let mut out = String::new();
-    let Some(rows) = snap["data"].as_array() else {
-        let _ = writeln!(&mut out, "QuotaBar · {host}");
-        let _ = writeln!(&mut out, "{}", "─".repeat(56));
-        return out;
-    };
-    let window_label = |w: &Value, multi_pool: bool| -> String {
-        let pool = w["pool"].as_str().unwrap_or("default");
-        let raw_label = w["label"]
-            .as_str()
-            .or_else(|| w["id"].as_str())
-            .unwrap_or("window");
-        if multi_pool || (!matches!(pool, "default" | "*" | "codex") && !pool.is_empty()) {
-            format!("{pool} · {raw_label}")
-        } else {
-            raw_label.to_string()
-        }
-    };
-    let mut label_width = 16usize;
-    for row in rows {
-        if let Some(ws) = row["windows"].as_array() {
-            let multi_pool = ws
-                .iter()
-                .filter_map(|w| w["pool"].as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                > 1;
-            for w in ws {
-                label_width = label_width.max(window_label(w, multi_pool).chars().count());
-            }
-        }
-    }
-    for (p, m, _) in top_models {
-        label_width = label_width.max(format!("{m} ({p})").chars().count());
-    }
-    label_width = label_width.min(34);
-    // Where "resets in" starts after the label, bar and percentage. The state lines up with it.
-    let last_column = label_width + 32;
-    let line_width = last_column + 16;
-    let _ = writeln!(&mut out, "QuotaBar · {host}");
-    let _ = writeln!(&mut out, "{}", "─".repeat(line_width));
-    if rows.is_empty() {
-        let _ = writeln!(&mut out, "No accounts configured.");
-        return out;
-    }
-    let mut any_unavailable = false;
-    for (idx, row) in rows.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let provider = row["provider"].as_str().unwrap_or("?");
-        let account = row["account"].as_str().unwrap_or("");
-        let status = row["status"].as_str().unwrap_or("unknown");
-        let observed = row["observed"].as_i64().unwrap_or(0);
-        let age = format_age(now_ts, observed);
-        let state = if age.is_empty() {
-            status.to_string()
-        } else {
-            format!("{status} · {age}")
+/// A sample older than this no longer says whether a tool is usable.
+const STALE: i64 = 660;
+const DIM: &str = "2";
+/// The parts of a window that `quotabar status` shows.
+struct Quota {
+    label: String,
+    minutes: i64,
+    left: f64,
+    reset: Option<i64>,
+    known: bool,
+}
+impl Quota {
+    fn new(w: &Value, now_ts: i64, fresh: bool) -> Self {
+        let minutes = w["minutes"].as_i64().unwrap_or(i64::MAX);
+        let label = match minutes {
+            300 => "5-hour",
+            1440 => "Daily",
+            10080 => "Weekly",
+            _ => w["label"].as_str().unwrap_or("Quota"),
         };
-        let header = format!("{provider} ({account})");
-        let pad = last_column.saturating_sub(header.chars().count());
-        let _ = writeln!(&mut out, "{header}{}{state}", " ".repeat(pad.max(2)));
-
-        let windows = row["windows"].as_array();
-        let has_windows = windows.is_some_and(|w| !w.is_empty());
-        if let Some(ws) = windows {
-            let multi_pool = ws
-                .iter()
-                .filter_map(|w| w["pool"].as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                > 1;
-            for w in ws {
-                let label = window_label(w, multi_pool);
-                let left = w["left"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
-                let filled = ((left / 5.0).round() as usize).min(20);
-                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-                let reset_str = w["reset"]
-                    .as_i64()
-                    .map(|r| format!("  resets in {}", format_countdown(r - now_ts)))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    &mut out,
-                    "  {label:<label_width$} [{bar}] {:>3}%{reset_str}",
-                    left.round() as i64
-                );
-            }
-        }
-        if !has_windows {
-            match status {
-                "unavailable" => {
-                    any_unavailable = true;
-                    if provider == "Claude" {
-                        let _ = writeln!(
-                            &mut out,
-                            "  no samples yet (configure Claude Code statusLine hook)"
-                        );
-                    } else {
-                        let _ = writeln!(&mut out, "  no samples yet");
-                    }
-                }
-                "error" => {
-                    let _ = writeln!(&mut out, "  last read failed");
-                }
-                "unsupported" => {
-                    let _ = writeln!(&mut out, "  unsupported provider");
-                }
-                _ => {
-                    let _ = writeln!(&mut out, "  no quota windows reported");
-                }
-            }
+        let reset = w["reset"].as_i64();
+        Quota {
+            label: label.into(),
+            minutes,
+            left: w["left"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0),
+            reset,
+            known: fresh && reset.is_none_or(|r| r > now_ts),
         }
     }
-    if !top_models.is_empty() {
-        let total: i64 = top_models.iter().map(|(_, _, n)| *n).sum();
-        let _ = writeln!(&mut out, "\nTop models (30d)");
-        for (p, m, n) in top_models {
-            let pct = if total > 0 {
-                (*n as f64 * 100.0) / total as f64
-            } else {
-                0.0
+}
+/// One line of the table: a tool, or one model pool of a tool that reports several.
+struct Line {
+    name: String,
+    detail: String,
+    quotas: Vec<Quota>,
+}
+fn style(text: &str, code: &str, color: bool) -> String {
+    if color && !code.is_empty() && !text.trim().is_empty() {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.into()
+    }
+}
+fn percent(n: f64) -> String {
+    let n = if n > 0.0 && n < 1.0 { 1.0 } else { n.round() };
+    format!("{n}%")
+}
+fn bar(left: f64, width: usize, code: &str, color: bool) -> String {
+    let mut filled = (left / 100.0 * width as f64).round() as usize;
+    if left > 0.0 {
+        filled = filled.max(1);
+    }
+    style(&"━".repeat(filled), code, color) + &style(&"─".repeat(width - filled), DIM, color)
+}
+fn list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+/// The same headline as the dashboard, with a countdown in place of a clock time.
+fn headline(rows: &[Value], now_ts: i64) -> String {
+    let (mut ready, mut out) = (vec![], vec![]);
+    for row in rows {
+        let name = row["provider"].as_str().unwrap_or("?");
+        let fresh = is_fresh(row, now_ts);
+        let mut pools: Vec<(&str, Vec<Quota>)> = vec![];
+        for w in row["windows"].as_array().into_iter().flatten() {
+            let pool = w["pool"].as_str().unwrap_or("default");
+            let quota = Quota::new(w, now_ts, fresh);
+            match pools.iter_mut().find(|(p, _)| *p == pool) {
+                Some((_, quotas)) => quotas.push(quota),
+                None => pools.push((pool, vec![quota])),
+            }
+        }
+        // "*" limits every pool. Alone, it is the only pool.
+        let (shared, mut own): (Vec<_>, Vec<_>) = pools.into_iter().partition(|(p, _)| *p == "*");
+        if own.is_empty() {
+            own.push(("*", vec![]));
+        }
+        let mut usable = false;
+        let mut blocked = true;
+        let mut back: Option<i64> = None;
+        for (_, quotas) in &own {
+            let all = || quotas.iter().chain(shared.iter().flat_map(|(_, q)| q));
+            let spent = |q: &&Quota| q.known && q.left <= 0.0;
+            let known = all().next().is_some() && all().all(|q| q.known);
+            if !all().any(|q| spent(&q)) {
+                blocked = false;
+                usable |= known;
+            } else if known {
+                let resets: Option<Vec<i64>> = all().filter(spent).map(|q| q.reset).collect();
+                let at = resets.and_then(|r| r.into_iter().max());
+                back = back.into_iter().chain(at).min();
+            }
+        }
+        if usable {
+            ready.push(name);
+        } else if blocked {
+            out.push((name, back));
+        }
+    }
+    let be = |n: usize| if n > 1 { "are" } else { "is" };
+    if !out.is_empty() {
+        let names: Vec<_> = out.iter().map(|(name, _)| *name).collect();
+        let who = if out.len() > 1 && out.len() == rows.len() {
+            "All tools".into()
+        } else {
+            list(&names)
+        };
+        let next = out
+            .iter()
+            .filter_map(|(name, back)| back.map(|at| (at, name)))
+            .min();
+        return match next {
+            None => format!("{who} {} out", be(out.len())),
+            Some((at, _)) if out.len() == 1 => {
+                format!("{who} is out for {}", format_countdown(at - now_ts))
+            }
+            Some((at, name)) => format!(
+                "{who} are out. {name} is back in {}.",
+                format_countdown(at - now_ts)
+            ),
+        };
+    }
+    if ready.is_empty() {
+        "No recent data".into()
+    } else if ready.len() > 1 && ready.len() == rows.len() {
+        "All tools are ready".into()
+    } else {
+        format!("{} {} ready", list(&ready), be(ready.len()))
+    }
+}
+fn is_fresh(row: &Value, now_ts: i64) -> bool {
+    row["status"] == "ok" && now_ts - row["observed"].as_i64().unwrap_or(0) <= STALE
+}
+/// What needs saying about a tool. Nothing when its numbers are current.
+fn status_note(row: &Value, now_ts: i64) -> String {
+    let observed = row["observed"].as_i64().unwrap_or(0);
+    match row["status"].as_str().unwrap_or("") {
+        "unsupported" => "Not supported".into(),
+        "error" => "Last check failed".into(),
+        _ if observed <= 0 && row["provider"] == "Claude" => {
+            "Shows after your next Claude Code session".into()
+        }
+        _ if observed <= 0 => "No data yet".into(),
+        _ if now_ts - observed > STALE => {
+            format!("Updated {} ago", format_countdown(now_ts - observed))
+        }
+        _ => String::new(),
+    }
+}
+fn status_lines(rows: &[Value], now_ts: i64) -> Vec<Line> {
+    let mut lines = vec![];
+    for row in rows {
+        let name = row["provider"].as_str().unwrap_or("?");
+        let note = status_note(row, now_ts);
+        let fresh = is_fresh(row, now_ts);
+        let windows = row["windows"].as_array().map_or(&[][..], |w| w);
+        let mut pools: Vec<&str> = vec![];
+        for w in windows {
+            let pool = w["pool"].as_str().unwrap_or("default");
+            if !pools.contains(&pool) {
+                pools.push(pool);
+            }
+        }
+        if pools.is_empty() {
+            pools.push("");
+        }
+        for (i, pool) in pools.iter().enumerate() {
+            let named = pools.len() > 1 && !matches!(*pool, "default" | "*" | "codex");
+            let mut detail = vec![];
+            if named {
+                detail.push(*pool);
+            }
+            if i == 0 && !note.is_empty() {
+                detail.push(&note);
+            }
+            lines.push(Line {
+                name: if i == 0 { name.into() } else { String::new() },
+                detail: detail.join(", "),
+                quotas: windows
+                    .iter()
+                    .filter(|w| w["pool"].as_str().unwrap_or("default") == *pool)
+                    .map(|w| Quota::new(w, now_ts, fresh))
+                    .collect(),
+            });
+        }
+    }
+    lines
+}
+fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool) -> String {
+    const PERCENT: usize = 6;
+    const GAP: usize = 3;
+    let now_ts = snap["time"].as_i64().unwrap_or_else(now);
+    let rows = snap["data"].as_array().map_or(&[][..], |r| r);
+    if rows.is_empty() {
+        return "No tools configured. Run `quotabar setup`.\n".into();
+    }
+    let lines = status_lines(rows, now_ts);
+    let mut columns: Vec<(i64, &str)> = vec![];
+    for q in lines.iter().flat_map(|l| &l.quotas) {
+        if !columns.iter().any(|(_, label)| *label == q.label) {
+            columns.push((q.minutes, &q.label));
+        }
+    }
+    columns.sort_by_key(|(minutes, _)| *minutes);
+    let chars = |s: &str| s.chars().count();
+    let shown = |m: &str| m.chars().take(32).collect::<String>();
+    let name_width = lines
+        .iter()
+        .filter(|l| !l.quotas.is_empty())
+        .flat_map(|l| [chars(&l.name), chars(&l.detail)])
+        .chain(top_models.iter().map(|(_, m, _)| chars(&shown(m))))
+        .max()
+        .unwrap_or(0)
+        .max(12)
+        + GAP;
+    // Two columns fit an 80-column terminal. More need shorter bars.
+    let count = columns.len().max(1);
+    let bar_width = (78usize.saturating_sub(name_width + count * PERCENT + (count - 1) * GAP)
+        / count)
+        .clamp(8, 24);
+    let column = PERCENT + bar_width;
+    let width = name_width + count * column + (count - 1) * GAP;
+    let rule = style(&"─".repeat(width), DIM, color);
+    // Pads by visible width, because colour codes take no space on screen.
+    let pad = |text: &str, width: usize, code: &str| {
+        style(text, code, color) + &" ".repeat(width.saturating_sub(chars(text)))
+    };
+    let mut table = vec![style(&headline(rows, now_ts), "1", color), String::new()];
+    if !columns.is_empty() {
+        let mut head = " ".repeat(name_width);
+        for (_, label) in &columns {
+            head += &pad(&format!("{label} left"), column + GAP, DIM);
+        }
+        table.push(head);
+    }
+    for line in &lines {
+        table.push(rule.clone());
+        let (first, second) = if line.name.is_empty() {
+            (pad(&line.detail, name_width, DIM), " ".repeat(name_width))
+        } else {
+            (
+                pad(&line.name, name_width, "1"),
+                pad(&line.detail, name_width, DIM),
+            )
+        };
+        let (mut top, mut bottom) = (first, second);
+        for (_, label) in &columns {
+            let Some(q) = line.quotas.iter().find(|q| q.label == *label) else {
+                top += &" ".repeat(column + GAP);
+                bottom += &" ".repeat(column + GAP);
+                continue;
             };
-            let filled = ((pct / 5.0).round() as usize).min(20);
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-            let label = format!("{m} ({p})");
-            let _ = writeln!(
-                &mut out,
-                "  {label:<label_width$} [{bar}] {:>3}%  ({n} {})",
-                pct.round() as i64,
-                if *n == 1 { "run" } else { "runs" }
-            );
+            let passed = q.reset.is_some_and(|r| r <= now_ts);
+            let (number, code) = match q.left {
+                _ if passed => ("–".into(), DIM),
+                n if !q.known => (percent(n), DIM),
+                n if n <= 0.0 => (percent(n), "1;31"),
+                n if n <= 20.0 => (percent(n), "1;33"),
+                n => (percent(n), "1"),
+            };
+            let reset = match q.reset {
+                _ if passed => "Has reset".into(),
+                Some(r) => format!("Resets in {}", format_countdown(r - now_ts)),
+                None => String::new(),
+            };
+            let left = if passed { 0.0 } else { q.left };
+            top += &pad(&number, PERCENT, code);
+            top += &(bar(left, bar_width, code, color) + &" ".repeat(GAP));
+            bottom += &(" ".repeat(PERCENT) + &pad(&reset, bar_width + GAP, DIM));
+        }
+        table.push(top);
+        if !bottom.trim().is_empty() {
+            table.push(bottom);
         }
     }
-    if any_unavailable {
-        let _ = writeln!(
-            &mut out,
-            "\nTip: run `quotabar status --live` to poll CLIs now."
-        );
+    let total: i64 = top_models.iter().map(|(_, _, n)| *n).sum();
+    if total > 0 {
+        table.push(String::new());
+        table.push(style("Models used in the last 30 days", "1", color));
+        table.push(rule);
+        for (_, model, n) in top_models {
+            let share = *n as f64 * 100.0 / total as f64;
+            table.push(format!(
+                "{}{}{}   {n} {}",
+                pad(&shown(model), name_width, ""),
+                pad(&percent(share), PERCENT, "1"),
+                bar(share, bar_width, "", color),
+                if *n == 1 { "run" } else { "runs" }
+            ));
+        }
+    }
+    let mut out = String::new();
+    for line in table {
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
     out
 }
@@ -1109,7 +1253,10 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&snap).unwrap());
         } else {
             let models = query_top_models(&c, 30);
-            print!("{}", format_status(&snap, &models));
+            let color = std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                && std::env::var_os("TERM").is_none_or(|v| v != "dumb");
+            print!("{}", format_status(&snap, &models, color));
         }
         return;
     }
@@ -1487,28 +1634,68 @@ mod tests {
             ("Claude".into(), "Opus".into(), 34),
             ("Codex".into(), "gpt-5-codex".into(), 16),
         ];
-        let rendered = format_status(&snap, &models);
-        assert!(rendered.contains("QuotaBar · Studio"));
-        assert!(rendered.contains("Codex (work)"));
-        assert!(rendered.contains("ok · 2m ago"));
-        assert!(rendered.contains("[████████████████░░░░]  80%  resets in 42m"));
-        assert!(rendered.contains("resets in 2d 4h"));
-        let column = |line: &str, text: &str| line.find(text).map(|i| line[..i].chars().count());
-        let states: Vec<_> = rendered
-            .lines()
-            .filter_map(|l| column(l, "ok · "))
-            .collect();
-        let resets: Vec<_> = rendered
-            .lines()
-            .filter_map(|l| column(l, "resets in"))
-            .collect();
-        assert!(!states.is_empty() && !resets.is_empty());
-        assert!(states.iter().chain(&resets).all(|c| *c == resets[0]));
-        assert!(rendered.contains("Claude (default)"));
-        assert!(rendered.contains("Top models (30d)"));
-        assert!(rendered.contains("Opus (Claude)"));
-        assert!(rendered.contains("(34 runs)"));
-        assert!(rendered.contains("quotabar status --live"));
+        let plain = format_status(&snap, &models, false);
+        assert!(plain.starts_with("Codex is ready\n"), "{plain}");
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.lines().all(|l| l.chars().count() <= 80), "{plain}");
+        for text in [
+            "5-hour left",
+            "Weekly left",
+            "80%",
+            "Resets in 42m",
+            "Resets in 2d 4h",
+            "Shows after your next Claude Code session",
+            "Opus",
+            "34 runs",
+        ] {
+            assert!(plain.contains(text), "{text} missing in {plain}");
+        }
+        // Each reset time starts under its bar.
+        let columns = |line: &str, text: &str| -> Vec<usize> {
+            line.match_indices(text)
+                .map(|(i, _)| line[..i].chars().count())
+                .collect()
+        };
+        let lines: Vec<_> = plain.lines().collect();
+        let i = lines.iter().position(|l| l.contains("Resets in")).unwrap();
+        let bars: Vec<_> = columns(lines[i - 1], " ━").iter().map(|c| c + 1).collect();
+        assert_eq!(bars, columns(lines[i], "Resets in"));
+        // Colour changes nothing but the codes.
+        let mut bare = format_status(&snap, &models, true);
+        for code in ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[1;31m", "\x1b[1;33m"] {
+            bare = bare.replace(code, "");
+        }
+        let trimmed: Vec<_> = bare.lines().map(str::trim_end).collect();
+        assert_eq!(trimmed, lines);
+    }
+    #[test]
+    fn status_headline() {
+        let t = 10_000;
+        let window = |pool: &str, left: f64, reset: i64| json!({"pool": pool, "id": pool, "label": "5h", "minutes": 300, "left": left, "reset": reset});
+        let tool = |name: &str, windows: Vec<Value>| json!({"provider": name, "account": "a", "observed": t, "status": "ok", "windows": windows});
+        let up = |name| tool(name, vec![window("default", 50.0, t + 600)]);
+        let down = |name, wait| tool(name, vec![window("default", 0.0, t + wait)]);
+        let say = |rows: &[Value]| headline(rows, t);
+        assert_eq!(say(&[up("A"), up("B")]), "All tools are ready");
+        assert_eq!(say(&[up("A"), down("B", 3600)]), "B is out for 1h");
+        assert_eq!(
+            say(&[down("A", 3600), down("B", 60)]),
+            "All tools are out. B is back in 1m."
+        );
+        assert_eq!(
+            say(&[up("A"), down("B", 60), down("C", 90)]),
+            "B and C are out. B is back in 1m."
+        );
+        // A pool with quota left keeps the tool usable, unless a shared limit is spent.
+        let pools = vec![window("x", 0.0, t + 60), window("y", 5.0, t + 60)];
+        assert_eq!(say(&[tool("A", pools.clone())]), "A is ready");
+        let shared = [pools, vec![window("*", 0.0, t + 120)]].concat();
+        assert_eq!(say(&[tool("A", shared)]), "A is out for 2m");
+        let mut old = up("A");
+        old["observed"] = json!(t - 3600);
+        assert_eq!(say(&[old.clone()]), "No recent data");
+        assert_eq!(status_note(&old, t), "Updated 1h ago");
+        assert_eq!(say(&[tool("A", vec![])]), "No recent data");
     }
     #[test]
     fn pair_uri_and_qr() {
