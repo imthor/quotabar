@@ -341,16 +341,19 @@ fn prompt_yes_no(question: &str, default_yes: bool) -> bool {
 
 fn claude_status_command(exe: &Path) -> String {
     if cli_on_path("quotabar") {
-        "quotabar claude-status".into()
+        "quotabar hook claude".into()
     } else {
-        format!("\"{}\" claude-status", exe.display())
+        format!("\"{}\" hook claude", exe.display())
     }
 }
 
 fn is_quotabar_status_line(val: &Value) -> bool {
     val.get("command")
         .and_then(|c| c.as_str())
-        .is_some_and(|cmd| cmd.contains("quotabar") && cmd.contains("claude-status"))
+        .is_some_and(|cmd| {
+            cmd.contains("quotabar")
+                && (cmd.contains("hook claude") || cmd.contains("claude-status"))
+        })
 }
 
 pub fn configure_claude_status_line(settings_path: &Path, command: &str) -> Result<String, String> {
@@ -446,7 +449,10 @@ pub fn configure_codex_stop_hook(
                 arr.iter().any(|item| {
                     item.get("command")
                         .and_then(|c| c.as_str())
-                        .is_some_and(|cmd| cmd.contains("quotabar") && cmd.contains("codex-stop"))
+                        .is_some_and(|cmd| {
+                            cmd.contains("quotabar")
+                                && (cmd.contains("hook codex") || cmd.contains("codex-stop"))
+                        })
                 })
             })
     });
@@ -455,7 +461,7 @@ pub fn configure_codex_stop_hook(
     }
 
     let cmd = format!(
-        "\"{}\" codex-stop \"{}\"",
+        "\"{}\" hook codex \"{}\"",
         exe.display(),
         data_dir.display()
     );
@@ -1289,15 +1295,15 @@ mod tests {
         let settings = dir.join("settings.json");
         fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
 
-        let msg = configure_claude_status_line(&settings, "quotabar claude-status").unwrap();
+        let msg = configure_claude_status_line(&settings, "quotabar hook claude").unwrap();
         assert!(msg.contains("configured"));
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(v["theme"], "dark");
-        assert_eq!(v["statusLine"]["command"], "quotabar claude-status");
+        assert_eq!(v["statusLine"]["command"], "quotabar hook claude");
 
         // Idempotent on second call.
         assert_eq!(
-            configure_claude_status_line(&settings, "quotabar claude-status").unwrap(),
+            configure_claude_status_line(&settings, "quotabar hook claude").unwrap(),
             "already configured"
         );
         // Removal cleans only statusLine and preserves other keys.

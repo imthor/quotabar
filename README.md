@@ -27,7 +27,7 @@
 - **Codex** uses [App Server](https://developers.openai.com/codex/app-server/) over stdio, initializes, then calls `account/rateLimits/read`. It normalizes primary and secondary windows from the limit map or the single legacy limit. CLI authentication stays on the machine.
 - **Antigravity** runs [agy usage --json](https://antigravity.google/docs/cli/commands/usage/) on a supporting version (try 1.5.22 or later). It accepts grouped or top-level fractional buckets under `command.data`. Count-only output, missing fields, incompatible sign-ins or changed schema may yield unknown. No model prompts, private APIs or token extraction.
 - **Grok Build** uses `grok agent stdio` over ACP JSON-RPC (`initialize`, then `_x.ai/billing`), normalizing `creditUsagePercent`, `currentPeriod`, and `subscription_tier` without scraping web APIs or extracting credentials.
-- **Claude** uses Claude Code's native `statusLine` JSON hook (`quotabar claude-status`), reading only `rate_limits.five_hour` and `rate_limits.seven_day` from `stdin`, discarding all other fields, and writing normalized windows into `quota.db` while printing a compact status line (`5h 76% · 7d 70%`). Never reads Keychain, OAuth tokens, or transcripts. Other unknown provider names show `unsupported`.
+- **Claude** uses Claude Code's native `statusLine` JSON hook (`quotabar hook claude`), reading only `rate_limits.five_hour` and `rate_limits.seven_day` from `stdin`, discarding all other fields, and writing normalized windows into `quota.db` while printing a compact status line (`5h 76% · 7d 70%`). Never reads Keychain, OAuth tokens, or transcripts. Other unknown provider names show `unsupported`.
 - The collector samples every five minutes. Each supported CLI gets one worker, a 30-second read deadline, a 512 KiB output cap, and exponential retry up to one hour. Failed reads keep prior reset metadata labeled unknown. History holds 30 days of normalized snapshots. Estimated burn uses positive changes within an unchanged reset window and is separate from activity.
 - **Cooking** counts explicit completed runs. A trusted local completion hook or wrapper can execute `quotabar record Codex 0123456789abcdef0123456789abcdef` from the private directory, replacing the example with a stable opaque 32-hex event ID for that completion. Use the exact configured provider name. On retries or mirrored hooks reuse the ID. Generate a new random ID for each distinct completion, never derive it from prompts or paths. For example, after one successful command use `./quotabar record Codex "$(openssl rand -hex 16)"`. Nothing automatically scans logs. Without a completion integration the run count is unavailable. Events hold provider, alias, ID and completion time only. Clients deduplicate across hosts, group by local time and mark missing days as no data. Activity reads the most recent 50,000 events per account within 366 days. Old events are pruned on polling.
 
@@ -70,7 +70,7 @@ For local verification use Rust with rustfmt and clippy, Node 22+, JDK 17+, Pyth
 To feed Claude Code's native `rate_limits` into QuotaBar without touching credentials or transcripts, add `"Claude": "default"` to `accounts` in your `config.json` (done automatically by `quotabar setup` when `claude` is on `PATH`) and configure `statusLine` in `~/.claude/settings.json`:
 
 ```json
-{"statusLine":{"type":"command","command":"quotabar claude-status"}}
+{"statusLine":{"type":"command","command":"quotabar hook claude"}}
 ```
 
 The handler selects only `rate_limits.five_hour` and `rate_limits.seven_day`, discards every other field, writes a normalized sample to `quota.db`, and prints a concise summary (e.g. `5h 76% · 7d 70%`) for Claude Code's status bar.
@@ -80,7 +80,7 @@ The handler selects only `rate_limits.five_hour` and `rate_limits.seven_day`, di
 Start the collector once to initialize the database. For versions supporting the [Codex Stop hook](https://learn.chatgpt.com/docs/hooks), merge this entry into your user hooks.json and substitute both absolute paths. Approve the hook in your CLI if prompted. Use a trusted local installation outside project directories.
 
 ```json
-{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"/absolute/path/quotabar\" codex-stop \"/absolute/path/private-directory\""}]}]}}
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"/absolute/path/quotabar\" hook codex \"/absolute/path/private-directory\""}]}]}}
 ```
 
 Codex supplies a JSON envelope on stdin. The handler selects only the event type and a UUID-shaped turn ID, ignores other fields, returns an empty JSON object, and records at most one Stop per turn. It never opens the transcript. Interrupt events, malformed IDs, oversized input, absent configuration and unavailable databases produce no event. This measures observed Stops, including a turn that another hook later continues. Avoid also recording the same turn manually.

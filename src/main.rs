@@ -412,9 +412,8 @@ Usage:
   quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
-  quotabar record <provider> <hex-id>  Record a completed run event
-  quotabar codex-stop [dir]            Codex Stop hook handler
-  quotabar claude-status [dir]         Claude Code statusLine hook handler",
+  quotabar hook <claude|codex> [dir]   Provider hook handler (reads JSON on stdin)
+  quotabar record <provider> <hex-id>  Record a completed run event",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -451,6 +450,39 @@ fn main() {
         if let Err(err) = setup::run_uninstall(&args[1..]) {
             eprintln!("quotabar uninstall: {err}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().is_some_and(|s| s == "hook") {
+        match args.get(1).map(String::as_str) {
+            Some("claude") => {
+                let dir = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(setup::resolve_data_dir);
+                if let Some(line) = claude_status(&dir) {
+                    if !line.is_empty() {
+                        println!("{line}");
+                    }
+                }
+            }
+            Some("codex") => {
+                let dir = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(setup::resolve_data_dir);
+                let _ = codex_stop(&dir);
+                println!("{{}}");
+            }
+            Some("-h" | "--help") | None => {
+                println!(
+                    "Usage: quotabar hook <claude|codex> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude  Claude Code statusLine hook (records 5h/7d rate limits)\n  codex   Codex Stop hook (records completed run events)"
+                );
+            }
+            Some(other) => {
+                eprintln!("Unknown hook target: {other} (expected `claude` or `codex`)");
+                std::process::exit(2);
+            }
         }
         return;
     }

@@ -40,7 +40,7 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
         workspace='discard_this_fixture',
         transcript_path='discard_this_fixture',
     ))
-    claude_res=subprocess.run([binary,'claude-status',root],input=claude_payload,text=True,capture_output=True,check=True)
+    claude_res=subprocess.run([binary,'hook','claude',root],input=claude_payload,text=True,capture_output=True,check=True)
     assert claude_res.stdout.strip()=='5h 76% · 7d 70%' and claude_res.stderr==''
     p=subprocess.Popen([binary],cwd=root,env={**os.environ,'PATH':directory})
     try:
@@ -60,7 +60,7 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
         p.wait()
     for event in ['Stop','Stop','Interrupt']:
         payload=json.dumps(dict(hook_event_name=event,turn_id=('a' if event=='Stop' else 'b')*32,last_assistant_message='discard_this_fixture',cwd='discard_this_fixture'))
-        response=subprocess.run([binary,'codex-stop',root],input=payload,text=True,capture_output=True,check=True)
+        response=subprocess.run([binary,'hook','codex',root],input=payload,text=True,capture_output=True,check=True)
         assert json.loads(response.stdout)=={} and response.stderr==''
     import sqlite3
     with sqlite3.connect(root/'quota.db') as db:
@@ -144,7 +144,7 @@ else:
     cfg_path=data_dir/'config.json'
 
     # 0. Strict CLI arg validation: --help is side-effect-free; unknown flags/subcommands fail.
-    for sub in ['setup','uninstall','pair','status','token']:
+    for sub in ['setup','uninstall','pair','status','token','hook']:
         h=subprocess.run([binary,sub,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
         assert f'Usage: quotabar {sub}' in h.stdout
     assert not data_dir.exists()
@@ -233,7 +233,7 @@ else:
 
     # 8. record and codex-stop fall back to default data dir when run from empty cwd.
     subprocess.run([binary,'record','Codex','1'*32],cwd=empty_cwd,env=env,check=True)
-    stop_res=subprocess.run([binary,'codex-stop'],cwd=empty_cwd,env=env,input=json.dumps(dict(hook_event_name='Stop',turn_id='2'*32)),text=True,capture_output=True,check=True)
+    stop_res=subprocess.run([binary,'hook','codex'],cwd=empty_cwd,env=env,input=json.dumps(dict(hook_event_name='Stop',turn_id='2'*32)),text=True,capture_output=True,check=True)
     assert json.loads(stop_res.stdout)=={}
     import sqlite3
     with sqlite3.connect(data_dir/'quota.db') as db:
@@ -267,7 +267,7 @@ else:
     c_setup=subprocess.run([binary,'setup','--yes','--no-service'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Claude Code statusLine hook: configured' in c_setup.stdout
     cs=json.loads(claude_settings.read_text())
-    assert cs['theme']=='dark-ansi' and 'claude-status' in cs['statusLine']['command']
+    assert cs['theme']=='dark-ansi' and 'hook claude' in cs['statusLine']['command']
     c_uninst=subprocess.run([binary,'uninstall','--purge'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Removed Claude Code statusLine hook' in c_uninst.stdout
     cs_after=json.loads(claude_settings.read_text())
