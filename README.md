@@ -1,15 +1,34 @@
 <p align="center">
-  <img src="mobile/icon.png" alt="QuotaBar logo" width="120" />
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/mobile/icon.png" alt="QuotaBar logo" width="120" />
 </p>
 
-<h1 align="center">QuotaBar</h1>
+# QuotaBar <a href="https://crates.io/crates/quotabar"><img src="https://img.shields.io/crates/v/quotabar" alt="Crates.io"></a> <a href="https://github.com/imthor/quotabar/actions/workflows/release.yml"><img src="https://github.com/imthor/quotabar/actions/workflows/release.yml/badge.svg" alt="Release"></a>
 
 See how much quota you have left in Claude Code, Codex, Grok Build and Antigravity, and when it resets. QuotaBar runs on your own computer and shows the result in your terminal, browser, Android phone or iPad.
 
-## Install
+## Installation
+
+### Prebuilt binary (recommended)
+
+Install a prebuilt binary directly into `~/.cargo/bin` without compiling from source using [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
-cargo install quotabar   # or: cargo binstall quotabar
+cargo binstall quotabar
+```
+
+You can also download prebuilt binaries directly from the [GitHub Releases](https://github.com/imthor/quotabar/releases) page.
+
+### From crates.io
+
+```sh
+cargo install quotabar
+```
+
+Published on [crates.io](https://crates.io/crates/quotabar).
+
+### Quick start
+
+```sh
 quotabar setup
 quotabar status
 ```
@@ -34,7 +53,7 @@ Open `http://127.0.0.1:8787/` and enter the token from `quotabar token`.
 
 Other devices connect through [Tailscale](https://tailscale.com/docs/reference/tailscale-cli/serve), so nothing is public.
 
-- **Android:** install the [app](mobile/README.md), run `quotabar pair` on your computer, then scan the code from **Devices**. If another app already uses your computer's Tailscale address, QuotaBar adds a port to its own, such as `:8787`.
+- **Android:** install the [Android app](https://imthor.github.io/apps/quotabar/) (or build from [mobile/README.md](mobile/README.md)), run `quotabar pair` on your computer, then scan the code from **Devices**. If another app already uses your computer's Tailscale address, QuotaBar adds a port to its own, such as `:8787`.
 - **iPad:** open your computer's Tailscale HTTPS address in Safari, then choose **Share → Add to Home Screen**. For reset notifications, build the app in `ios` with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and add `"null"` to `origins` in the config. That lets other local pages ask for access too, so keep your tokens private.
 
 ## Several computers

@@ -49,12 +49,16 @@ write("meta.json", {
   name: expo.name,
   slug,
   category: "Productivity",
-  tagline: "Private quota tracking and local reset alerts.",
+  tagline: "Private quota tracking and reset reminders on Android.",
   summary:
-    "Private Android dashboard for AI coding tool quotas across your computers over Tailscale Serve, with reset countdowns, local Android alarms, home-screen widget, cooking activity heatmaps, and SHA-256 verified in-app updates.",
+    "Check remaining quotas for Claude Code, Codex, Grok Build, and Antigravity across your computers, with a home-screen widget, reset reminders, and verified in-app updates. Connects to the quotabar CLI over Tailscale.",
   platform: "android",
   releaseUrl: "https://github.com/imthor/apps/releases/tag/" + tag,
   links: [
+    {
+      label: "CLI",
+      href: "./quotabar-cli/",
+    },
     {
       label: "Privacy Policy",
       href: "./" + slug + "/privacy-policy.html",
