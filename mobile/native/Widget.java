@@ -70,6 +70,21 @@ public class Widget extends AppWidgetProvider {
         c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
   }
 
+  static int logo(String provider) {
+    switch (provider) {
+      case "Claude":
+        return R.drawable.tool_claude;
+      case "Codex":
+        return R.drawable.tool_codex;
+      case "Grok Build":
+        return R.drawable.tool_grok;
+      case "Antigravity":
+        return R.drawable.tool_antigravity;
+      default:
+        return 0;
+    }
+  }
+
   private static class Drawing {
     final Context c;
     final JSONArray rows;
@@ -166,21 +181,6 @@ public class Widget extends AppWidgetProvider {
           method,
           ColorStateList.valueOf(pick(pair, 0)),
           ColorStateList.valueOf(pick(pair, 1)));
-    }
-
-    static int logo(String provider) {
-      switch (provider) {
-        case "Claude":
-          return R.drawable.tool_claude;
-        case "Codex":
-          return R.drawable.tool_codex;
-        case "Grok Build":
-          return R.drawable.tool_grok;
-        case "Antigravity":
-          return R.drawable.tool_antigravity;
-        default:
-          return 0;
-      }
     }
   }
 }

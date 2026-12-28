@@ -1,0 +1,8 @@
+<!-- The logo in one colour, because Android uses only its shape. The gaps are wider than in icon.png so the bars stay apart at this size. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="768" android:viewportHeight="768">
+<group android:translateX="-124" android:translateY="-147">
+<path android:strokeColor="#ffffffff" android:strokeWidth="80" android:pathData="M508,222a286,286 0,1 1,0 572a286,286 0,1 1,0 -572z"/>
+<path android:strokeColor="#ffffffff" android:strokeWidth="88" android:strokeLineCap="round" android:pathData="M690,758L770,838"/>
+<path android:strokeColor="#ffffffff" android:strokeWidth="76" android:pathData="M388,508V636M508,442V636M628,380V636"/>
+</group>
+</vector>

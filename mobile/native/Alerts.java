@@ -55,6 +55,8 @@ public class Alerts extends BroadcastReceiver {
         if (p.getBoolean(occurrence, false)) continue;
         if (Timing.due(System.currentTimeMillis(), time, false)) {
           if (!n.areNotificationsEnabled()) continue;
+          // The ID starts with the tool, as in `bucket` in model.js.
+          int logo = Widget.logo(new JSONArray(id).getString(0));
           String body =
               item.optBoolean("confirmed")
                   ? "Your quota has reset."
@@ -63,7 +65,8 @@ public class Alerts extends BroadcastReceiver {
               occurrence,
               1,
               new Notification.Builder(c, "reset")
-                  .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                  .setSmallIcon(logo != 0 ? logo : R.drawable.notification)
+                  .setColor(0xff7c73f6)
                   .setContentTitle(item.getString("title"))
                   .setContentText(body)
                   .setStyle(new Notification.BigTextStyle().bigText(body))
