@@ -341,7 +341,7 @@
       (!hosts.length && native
         ? '<button id="sample">Explore sample data</button>'
         : "") +
-      `<form><h2>Add collector</h2><input type="url" placeholder="https://device.tailnet.ts.net" ${native ? "required" : ""} id="url"><input type="password" id="token" autocomplete="off" required placeholder="Read-only token"><button>Add device</button></form><small>Stored on this device. Use only your private Serve address.</small>${window.Quota ? '<button id="exact">Alarm permissions</button>' : ""}`
+      `<form><h2>Add collector</h2><input type="url" placeholder="${native ? "https://device.tailnet.ts.net" : "Leave blank for this server, or https://device.tailnet.ts.net"}" ${native ? "required" : ""} id="url"><input type="password" id="token" autocomplete="off" required placeholder="Read-only token"><button type="submit">Add device</button></form><small>Stored on this device. Leave URL blank for this local server, or use a private Tailscale Serve address.</small>${window.Quota ? '<button id="exact">Alarm permissions</button>' : ""}`
     );
   }
   function render() {
@@ -460,7 +460,7 @@
       for (const id of Object.keys(alerts))
         if (!windows.some((w) => w.key === id)) delete alerts[id];
       reconcile();
-    }
+    } else return;
     render();
   };
   document.onchange = (e) => {
@@ -479,19 +479,25 @@
   };
   document.onsubmit = (e) => {
     e.preventDefault();
-    const url = $("#url").value.replace(/\/$/, "");
+    let url = $("#url").value.trim().replace(/\/$/, "");
+    if (!native && url && url === location.origin) url = "";
+    const token = $("#token").value.trim();
     if (
       (url && !/^https:\/\/[a-z0-9.-]+\.ts\.net$/i.test(url)) ||
       hosts.some((h) => h.url === url)
     ) {
-      alert("Use a unique Tailscale HTTPS origin");
+      alert("Use a unique Tailscale HTTPS origin (or leave blank for this server)");
+      return;
+    }
+    if (!token) {
+      alert("Enter a read-only token.");
       return;
     }
     if (hosts.some((h) => h.url === "sample")) {
       alert("Forget the sample device first.");
       return;
     }
-    hosts.push({ url, token: $("#token").value });
+    hosts.push({ url, token });
     save("hosts", hosts);
     tab = 0;
     render();
