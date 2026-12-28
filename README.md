@@ -53,6 +53,10 @@ quotabar status
 
 Open `http://127.0.0.1:8787/` and enter the token from `quotabar token`.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/screenshots/web.png" alt="Quotas page of the web dashboard" width="700" />
+</p>
+
 ## Phone and tablet
 
 Other devices connect through [Tailscale](https://tailscale.com/docs/reference/tailscale-cli/serve), so nothing is public.
