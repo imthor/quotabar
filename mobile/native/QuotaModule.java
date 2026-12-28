@@ -1,5 +1,6 @@
 package app.privatequota;
 
+import android.app.Activity;
 import android.app.AlarmManager;
 import android.content.*;
 import android.content.pm.*;
@@ -7,7 +8,9 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.Window;
 import androidx.core.content.FileProvider;
+import androidx.core.view.WindowCompat;
 import com.facebook.react.bridge.*;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 import java.io.*;
@@ -130,6 +133,19 @@ public class QuotaModule extends ReactContextBaseJavaModule {
               Alerts.replace(app, pending);
               Widget.save(app, widget);
             });
+  }
+
+  /** Matches the system navigation bar to the app's theme. Android sets it only at launch. */
+  @ReactMethod
+  public void setDarkBars(boolean dark) {
+    UiThreadUtil.runOnUiThread(
+        () -> {
+          Activity activity = getCurrentActivity();
+          if (activity == null) return;
+          Window window = activity.getWindow();
+          WindowCompat.getInsetsController(window, window.getDecorView())
+              .setAppearanceLightNavigationBars(!dark);
+        });
   }
 
   @ReactMethod

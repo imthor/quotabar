@@ -39,6 +39,7 @@ const images = {
   quotas: require("./images/quotas.png"),
   activity: require("./images/activity.png"),
   devices: require("./images/devices.png"),
+  settings: require("./images/settings.png"),
   open: require("./images/open.png"),
   back: require("./images/back.png"),
 };

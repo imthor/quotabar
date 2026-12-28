@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   AppState,
+  Appearance,
   BackHandler,
   KeyboardAvoidingView,
   Linking,
@@ -39,6 +40,7 @@ import {
 import { Activity } from "./Activity";
 import { Devices } from "./Devices";
 import { Quotas, Tool } from "./Quotas";
+import { Settings } from "./Settings";
 import { useUpdates } from "./useUpdates";
 import {
   Icon,
@@ -56,10 +58,21 @@ import config from "./app.json";
 const native = NativeModules.Quota;
 const { version, android } = config.expo;
 const MAX_AGE = 300; // The collector polls this often, in seconds.
-const tabs = { quotas: "Quotas", activity: "Activity", devices: "Devices" };
+const tabs = {
+  quotas: "Quotas",
+  activity: "Activity",
+  devices: "Devices",
+  settings: "Settings",
+};
+// Applies to the whole app, including Android's own dialogs.
+const applyAppearance = (value) =>
+  Appearance.setColorScheme(value === "system" ? null : value);
 
 export default function App() {
   const dark = useColorScheme() === "dark";
+  useEffect(() => {
+    native?.setDarkBars(dark);
+  }, [dark]);
   return (
     <SafeAreaProvider>
       <Theme.Provider value={dark ? palettes.dark : palettes.light}>
@@ -229,6 +242,7 @@ function Dashboard() {
       const { updateMeta, ...rest } = migrate(saved);
       updates.restore(updateMeta);
       latest.current.store = { ...rest, updateMeta };
+      if (rest.appearance !== "system") applyAppearance(rest.appearance);
       setStore(latest.current.store);
       wake();
     });
@@ -256,8 +270,10 @@ function Dashboard() {
   const connected = !!store?.hosts.length;
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (!connected || (page === "quotas" && !tool)) return false;
-      open("quotas");
+      const home = connected ? "quotas" : "devices";
+      if (page === home && !tool) return false;
+      if (!connected && page !== "settings") return false;
+      open(home);
       return true;
     });
     return () => sub.remove();
@@ -362,7 +378,7 @@ function Dashboard() {
     h.url === "sample"
       ? "Sample data"
       : store.cache[h.url]?.snapshot.host || h.url;
-  const shown = connected ? page : "devices",
+  const shown = connected || page === "settings" ? page : "devices",
     line = tool && lines(rows).find((l) => l.key === tool);
   const troubles = (
     <>
@@ -385,7 +401,7 @@ function Dashboard() {
               ? "This version is no longer supported. Update QuotaBar"
               : `Update QuotaBar to ${updates.update.version}`
           }
-          onPress={() => open("devices")}
+          onPress={() => open("settings")}
         />
       )}
     </>
@@ -419,6 +435,14 @@ function Dashboard() {
                 open("quotas");
                 refresh();
               }}
+            />
+          ) : shown === "settings" ? (
+            <Settings
+              appearance={store.appearance}
+              onAppearance={(appearance) => {
+                applyAppearance(appearance);
+                commit({ appearance });
+              }}
               version={version}
               updates={updates}
             />
@@ -446,12 +470,13 @@ function Dashboard() {
           )}
         </ScrollView>
       </KeyboardAvoidingView>
-      {connected && (
-        <View
-          accessibilityRole="tablist"
-          style={{ ...row, borderTopWidth: 1, borderColor: c.line }}
-        >
-          {Object.entries(tabs).map(([id, label]) => {
+      <View
+        accessibilityRole="tablist"
+        style={{ ...row, borderTopWidth: 1, borderColor: c.line }}
+      >
+        {Object.entries(tabs)
+          .filter(([id]) => connected || id === "devices" || id === "settings")
+          .map(([id, label]) => {
             const on = shown === id,
               color = on ? c.accent : c.sub;
             return (
@@ -475,8 +500,7 @@ function Dashboard() {
               </Pressable>
             );
           })}
-        </View>
-      )}
+      </View>
     </SafeAreaView>
   );
 }

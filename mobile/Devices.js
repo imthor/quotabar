@@ -139,66 +139,7 @@ function AddDevice({ onAdd }) {
   );
 }
 
-function Updates({ version, updates }) {
-  const c = useTheme(),
-    { update, info, busy, progress, ready, check, install, cancel } = updates;
-  return (
-    <View style={{ gap: 12 }}>
-      <Subheading>
-        {update
-          ? `Version ${update.version} is available`
-          : `Version ${version}`}
-      </Subheading>
-      {update?.releaseNotes.map((text) => (
-        <Txt key={text} color={c.sub}>
-          {text}
-        </Txt>
-      ))}
-      {!!info && <Small accessibilityLiveRegion="polite">{info}</Small>}
-      {busy === "downloading" ? (
-        <>
-          <Txt>Downloading, {Math.round(progress * 100)}%</Txt>
-          <View style={{ height: 4, backgroundColor: c.line }}>
-            <View
-              style={{
-                height: 4,
-                width: progress * 100 + "%",
-                backgroundColor: c.accent,
-              }}
-            />
-          </View>
-          <Button label="Cancel download" onPress={cancel} />
-        </>
-      ) : update ? (
-        <Button
-          label={
-            ready
-              ? "Install update"
-              : `Download update (${(update.sizeBytes / 1e6).toFixed(0)} MB)`
-          }
-          onPress={install}
-        />
-      ) : (
-        <Button
-          label="Check for updates"
-          disabled={!!busy}
-          onPress={() => check(true)}
-        />
-      )}
-    </View>
-  );
-}
-
-export function Devices({
-  hosts,
-  name,
-  problems,
-  onAdd,
-  onRemove,
-  onSample,
-  version,
-  updates,
-}) {
+export function Devices({ hosts, name, problems, onAdd, onRemove, onSample }) {
   const c = useTheme();
   return (
     <View style={{ gap: 32 }}>
@@ -240,7 +181,6 @@ export function Devices({
           <Link label="Explore sample data" onPress={onSample} />
         )}
       </View>
-      <Updates version={version} updates={updates} />
     </View>
   );
 }

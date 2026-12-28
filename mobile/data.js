@@ -100,6 +100,7 @@ function migrate(saved) {
     cache,
     selected: saved.selected || {},
     runs: saved.runs || null,
+    appearance: saved.appearance || "system",
     updateMeta: saved.updateMeta,
   };
 }

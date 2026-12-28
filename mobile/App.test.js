@@ -1,7 +1,7 @@
 jest.setTimeout(60000);
 import React from "react";
 import { act, create } from "react-test-renderer";
-import { BackHandler, NativeModules, Text } from "react-native";
+import { Appearance, BackHandler, NativeModules, Text } from "react-native";
 jest.mock("react-native-safe-area-context", () => ({
   SafeAreaProvider: "View",
   SafeAreaView: "View",
@@ -28,6 +28,7 @@ const native = (NativeModules.Quota = {
   sync: jest.fn(),
   canScheduleExactAlarms: jest.fn(async () => false),
   openAlarmSettings: jest.fn(),
+  setDarkBars: jest.fn(),
   cleanupOldApks: jest.fn(async () => true),
   canRequestPackageInstalls: jest.fn(async () => true),
   openInstallPermissionSettings: jest.fn(async () => true),
@@ -204,6 +205,7 @@ test("data from version 0.1.0 opens, and an offline device keeps its quotas", as
 
 test("updates are found, downloaded once and handed to Android", async () => {
   await open();
+  await tap("Settings");
   expect(has("Version 0.2.0")).toBe(true);
   await tap("Check for updates");
   expect(has("You have the latest version")).toBe(true);
@@ -226,13 +228,33 @@ test("updates are found, downloaded once and handed to Android", async () => {
     "/cache/verified/quotabar-v1.0.0.apk",
   );
   expect(saved().updateMeta.manifest.version).toBe("1.0.0");
+  await tap("Devices");
   await tap("Explore sample data");
   expect(has("Update QuotaBar to 1.0.0")).toBe(true);
   expect(saved().updateMeta.manifest.version).toBe("1.0.0");
 });
 
+test("appearance is applied, kept and restored", async () => {
+  const set = jest
+    .spyOn(Appearance, "setColorScheme")
+    .mockImplementation(() => {});
+  await open();
+  expect(set).not.toHaveBeenCalled();
+  await tap("Settings");
+  await tap("Dark");
+  expect(set).toHaveBeenLastCalledWith("dark");
+  expect(saved().appearance).toBe("dark");
+  await tap("System");
+  expect(set).toHaveBeenLastCalledWith(null);
+  await settle(() => view.unmount());
+  await open({ appearance: "light" });
+  expect(set).toHaveBeenLastCalledWith("light");
+  set.mockRestore();
+});
+
 test("a manifest pointing elsewhere is refused", async () => {
   await open();
+  await tap("Settings");
   release = {
     ok: true,
     status: 200,
