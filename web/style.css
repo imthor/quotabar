@@ -7,7 +7,7 @@
   --hover: #f4f6f7;
   --accent: #7250af;
   --on-accent: #fff;
-  --amber: #b06a00;
+  --green: #097746;
   --red: #bc333d;
 }
 @media (prefers-color-scheme: dark) {
@@ -19,7 +19,7 @@
     --hover: #1a1e21;
     --accent: #b79be9;
     --on-accent: #1b1230;
-    --amber: #ffc365;
+    --green: #7cdeb1;
     --red: #ff8689;
   }
 }
@@ -245,6 +245,7 @@ a.row:hover {
   column-gap: 8px;
 }
 .cell strong {
+  color: var(--green);
   font-size: 20px;
 }
 .cell small {
@@ -263,13 +264,14 @@ a.row:hover {
 .bar i {
   display: block;
   height: 100%;
-  background: var(--ink);
+  background: var(--green);
 }
-.low .bar i {
-  background: var(--amber);
-}
+.low strong,
 .out strong {
   color: var(--red);
+}
+.low .bar i {
+  background: var(--red);
 }
 .old strong {
   color: var(--sub);

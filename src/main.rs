@@ -875,9 +875,8 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool
             let (number, code) = match q.left {
                 _ if passed => ("–".into(), DIM),
                 n if !q.known => (percent(n), DIM),
-                n if n <= 0.0 => (percent(n), "1;31"),
-                n if n <= 20.0 => (percent(n), "1;33"),
-                n => (percent(n), "1"),
+                n if n <= 20.0 => (percent(n), "1;31"),
+                n => (percent(n), "1;32"),
             };
             let reset = match q.reset {
                 _ if passed => "Has reset".into(),
@@ -1662,11 +1661,17 @@ mod tests {
         assert_eq!(bars, columns(lines[i], "Resets in"));
         // Colour changes nothing but the codes.
         let mut bare = format_status(&snap, &models, true);
-        for code in ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[1;31m", "\x1b[1;33m"] {
+        for code in ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[1;31m", "\x1b[1;32m"] {
             bare = bare.replace(code, "");
         }
         let trimmed: Vec<_> = bare.lines().map(str::trim_end).collect();
         assert_eq!(trimmed, lines);
+        // Green while there is plenty left, red from 20%.
+        let mut low = snap.clone();
+        low["data"][0]["windows"][1]["left"] = json!(20.0);
+        let low = format_status(&low, &models, true);
+        assert!(low.contains("\x1b[1;32m80%"), "{low}");
+        assert!(low.contains("\x1b[1;31m20%"), "{low}");
     }
     #[test]
     fn status_headline() {
