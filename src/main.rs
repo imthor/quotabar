@@ -454,8 +454,8 @@ fn print_help() {
 Usage:
   quotabar                             Start the collector server
   quotabar status [--live] [--json]    Print current quota status in the terminal
-  quotabar setup [--no-service]        Create config and install background service
-  quotabar uninstall [--purge]         Stop and remove background service
+  quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
+  quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
   quotabar demo [mode]                 Run in-memory demo (partial|ready|blocked|stale|offline)
   quotabar record <provider> <hex-id>  Record a completed run event
@@ -480,12 +480,18 @@ fn main() {
         println!("quotabar {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    let mut pair_after_setup = false;
     if args.first().is_some_and(|s| s == "setup") {
-        if let Err(err) = setup::run_setup(&args[1..]) {
-            eprintln!("quotabar setup: {err}");
-            std::process::exit(1);
+        match setup::run_setup(&args[1..]) {
+            Ok(res) if res.pair_now => {
+                pair_after_setup = true;
+            }
+            Ok(_) => return,
+            Err(err) => {
+                eprintln!("quotabar setup: {err}");
+                std::process::exit(1);
+            }
         }
-        return;
     }
     if args.first().is_some_and(|s| s == "uninstall") {
         if let Err(err) = setup::run_uninstall(&args[1..]) {
@@ -515,10 +521,12 @@ fn main() {
         }
         return;
     }
-    if let Some(cmd) = args.first() {
-        if !matches!(cmd.as_str(), "demo" | "pair" | "record" | "status") {
-            eprintln!("Unknown command: {cmd}. Run `quotabar --help` for usage.");
-            std::process::exit(2);
+    if !pair_after_setup {
+        if let Some(cmd) = args.first() {
+            if !matches!(cmd.as_str(), "demo" | "pair" | "record" | "status") {
+                eprintln!("Unknown command: {cmd}. Run `quotabar --help` for usage.");
+                std::process::exit(2);
+            }
         }
     }
     let mut status_json = false;
@@ -593,31 +601,35 @@ fn main() {
                 .collect(),
         }
     };
-    if args.first().is_some_and(|s| s == "pair") {
-        let (explicit_url, index): (Option<String>, usize) = match args.get(1) {
-            None => (None, 0),
-            Some(arg1) if arg1.parse::<usize>().is_ok() => {
-                if args.len() > 2 {
-                    eprintln!("Usage: quotabar pair [url] [client-index]");
-                    std::process::exit(2);
+    if pair_after_setup || args.first().is_some_and(|s| s == "pair") {
+        let (explicit_url, index): (Option<String>, usize) = if pair_after_setup {
+            (None, 0)
+        } else {
+            match args.get(1) {
+                None => (None, 0),
+                Some(arg1) if arg1.parse::<usize>().is_ok() => {
+                    if args.len() > 2 {
+                        eprintln!("Usage: quotabar pair [url] [client-index]");
+                        std::process::exit(2);
+                    }
+                    (None, arg1.parse::<usize>().unwrap())
                 }
-                (None, arg1.parse::<usize>().unwrap())
-            }
-            Some(arg1) => {
-                if args.len() > 3 {
-                    eprintln!("Usage: quotabar pair [url] [client-index]");
-                    std::process::exit(2);
-                }
-                let idx: usize = args
-                    .get(2)
-                    .map(|s| {
-                        s.parse().unwrap_or_else(|_| {
-                            eprintln!("Invalid client-index: {s}");
-                            std::process::exit(2);
+                Some(arg1) => {
+                    if args.len() > 3 {
+                        eprintln!("Usage: quotabar pair [url] [client-index]");
+                        std::process::exit(2);
+                    }
+                    let idx: usize = args
+                        .get(2)
+                        .map(|s| {
+                            s.parse().unwrap_or_else(|_| {
+                                eprintln!("Invalid client-index: {s}");
+                                std::process::exit(2);
+                            })
                         })
-                    })
-                    .unwrap_or(0);
-                (Some(arg1.clone()), idx)
+                        .unwrap_or(0);
+                    (Some(arg1.clone()), idx)
+                }
             }
         };
         let Some(token) = cfg.clients.get(index) else {

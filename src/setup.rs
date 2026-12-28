@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    io::Write as _,
+    io::{self, BufRead as _, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -296,6 +296,186 @@ fn home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME environment variable is not set".to_string())
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn prompt_line(question: &str, default: &str) -> String {
+    print!("{question} [{default}]: ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_ok() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    default.to_string()
+}
+
+fn prompt_yes_no(question: &str, default_yes: bool) -> bool {
+    let hint = if default_yes { "Y/n" } else { "y/N" };
+    print!("{question} [{hint}]: ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_ok() {
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return true,
+            "n" | "no" => return false,
+            _ => {}
+        }
+    }
+    default_yes
+}
+
+fn claude_status_command(exe: &Path) -> String {
+    if cli_on_path("quotabar") {
+        "quotabar claude-status".into()
+    } else {
+        format!("\"{}\" claude-status", exe.display())
+    }
+}
+
+fn is_quotabar_status_line(val: &Value) -> bool {
+    val.get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(|cmd| cmd.contains("quotabar") && cmd.contains("claude-status"))
+}
+
+pub fn configure_claude_status_line(settings_path: &Path, command: &str) -> Result<String, String> {
+    let mut root: Value = if settings_path.is_file() {
+        let raw = fs::read_to_string(settings_path)
+            .map_err(|e| format!("Failed to read {}: {e}", settings_path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not valid JSON: {e}", settings_path.display()))?
+    } else {
+        json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a JSON object", settings_path.display()))?;
+    if let Some(existing) = obj.get("statusLine") {
+        if is_quotabar_status_line(existing) {
+            return Ok("already configured".into());
+        }
+        return Ok(format!(
+            "skipped (existing statusLine preserved in {})",
+            settings_path.display()
+        ));
+    }
+    obj.insert(
+        "statusLine".into(),
+        json!({ "type": "command", "command": command }),
+    );
+    if let Some(parent) = settings_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize {}: {e}", settings_path.display()))?;
+    fs::write(settings_path, pretty + "\n")
+        .map_err(|e| format!("Failed to write {}: {e}", settings_path.display()))?;
+    Ok(format!("configured in {}", settings_path.display()))
+}
+
+pub fn remove_claude_status_line(settings_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(settings_path) else {
+        return false;
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return false;
+    };
+    if !obj.get("statusLine").is_some_and(is_quotabar_status_line) {
+        return false;
+    }
+    obj.remove("statusLine");
+    if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+        if fs::write(settings_path, pretty + "\n").is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn configure_codex_stop_hook(
+    hooks_path: &Path,
+    exe: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let mut root: Value = if hooks_path.is_file() {
+        let raw = fs::read_to_string(hooks_path)
+            .map_err(|e| format!("Failed to read {}: {e}", hooks_path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not valid JSON: {e}", hooks_path.display()))?
+    } else {
+        json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a JSON object", hooks_path.display()))?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("`hooks` in {} must be a JSON object", hooks_path.display()))?;
+    let stop = hooks
+        .entry("Stop")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("`hooks.Stop` in {} must be an array", hooks_path.display()))?;
+
+    let already = stop.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|cmd| cmd.contains("quotabar") && cmd.contains("codex-stop"))
+                })
+            })
+    });
+    if already {
+        return Ok("already configured".into());
+    }
+
+    let cmd = format!(
+        "\"{}\" codex-stop \"{}\"",
+        exe.display(),
+        data_dir.display()
+    );
+    stop.push(json!({
+        "hooks": [{
+            "type": "command",
+            "command": cmd
+        }]
+    }));
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize {}: {e}", hooks_path.display()))?;
+    fs::write(hooks_path, pretty + "\n")
+        .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))?;
+    Ok(format!("configured in {}", hooks_path.display()))
+}
+
 #[cfg(target_os = "macos")]
 fn current_uid(path: &Path) -> u32 {
     fs::metadata(path)
@@ -517,23 +697,32 @@ fn parse_port(val: &Value) -> Option<u16> {
         .filter(|&p| p > 0)
 }
 
-pub fn run_setup(args: &[String]) -> Result<(), String> {
+pub struct SetupResult {
+    pub pair_now: bool,
+}
+
+pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
     let mut no_service = false;
+    let mut assume_yes = false;
     for arg in args {
         match arg.as_str() {
             "--no-service" => no_service = true,
+            "-y" | "--yes" => assume_yes = true,
             "-h" | "--help" => {
-                println!("Usage: quotabar setup [--no-service]\n\nCreate config in the default data directory and install the user background service.");
-                return Ok(());
+                println!(
+                    "Usage: quotabar setup [--yes] [--no-service]\n\nInteractive setup wizard: creates config, configures provider hooks (Claude Code statusLine, optional Codex Stop), installs the background service, and optionally pairs over Tailscale.\n  -y, --yes       Accept defaults without prompting\n  --no-service    Skip installing the background service"
+                );
+                return Ok(SetupResult { pair_now: false });
             }
             other => {
                 return Err(format!(
-                    "Unknown argument for `quotabar setup`: {other} (expected `--no-service` or `--help`)"
+                    "Unknown argument for `quotabar setup`: {other} (expected `--yes`, `--no-service`, or `--help`)"
                 ));
             }
         }
     }
 
+    let interactive = !assume_yes && io::stdin().is_terminal();
     let data_dir = default_data_dir()?;
     fs::create_dir_all(&data_dir)
         .map_err(|e| format!("Failed to create {}: {e}", data_dir.display()))?;
@@ -541,21 +730,112 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("Failed to set permissions on {}: {e}", data_dir.display()))?;
 
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to determine quotabar executable path: {e}"))?;
+    #[cfg(not(windows))]
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+
+    let providers = [
+        ("Codex", "codex"),
+        ("Antigravity", "agy"),
+        ("Claude", "claude"),
+        ("Grok Build", "grok"),
+    ];
+
     let config_path = data_dir.join("config.json");
     let port: u16;
+    let mut accounts: BTreeMap<String, String>;
+
     if config_path.is_file() {
         let raw = fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
-        let val: Value = serde_json::from_str(&raw)
+        let mut val: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("Existing {} is invalid JSON: {e}", config_path.display()))?;
         port = parse_port(&val)
             .ok_or_else(|| format!("Existing {} has an invalid port", config_path.display()))?;
+        accounts = val["accounts"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
         println!("Using existing config: {}", config_path.display());
+
+        if interactive && prompt_yes_no("Update monitored providers?", false) {
+            let mut next = BTreeMap::new();
+            for (name, bin) in providers {
+                let detected = cli_on_path(bin);
+                let currently = accounts.contains_key(name);
+                let tag = if detected {
+                    "detected"
+                } else {
+                    "not found on PATH"
+                };
+                if prompt_yes_no(&format!("  Monitor {name} ({tag})?"), currently || detected) {
+                    let alias = accounts
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "default".into());
+                    next.insert(name.into(), alias);
+                }
+            }
+            if !next.is_empty() {
+                accounts = next;
+                val["accounts"] = json!(accounts);
+                let pretty = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("Failed to serialize config: {e}"))?;
+                write_private_file(&config_path, &(pretty + "\n"))?;
+                println!("Updated providers in {}", config_path.display());
+            }
+        }
     } else {
-        port = 8787;
-        let host = detect_host();
+        let default_host = detect_host();
+        let host = if interactive {
+            println!("QuotaBar setup");
+            prompt_line("Host label", &default_host)
+        } else {
+            default_host
+        };
+        port = if interactive {
+            loop {
+                let raw = prompt_line("Local port", "8787");
+                if let Ok(p) = raw.parse::<u16>() {
+                    if p > 0 {
+                        break p;
+                    }
+                }
+                eprintln!("Please enter a valid port number (1-65535).");
+            }
+        } else {
+            8787
+        };
+
+        accounts = if interactive {
+            let mut chosen = BTreeMap::new();
+            println!("Select providers to monitor:");
+            for (name, bin) in providers {
+                let detected = cli_on_path(bin);
+                let tag = if detected {
+                    "detected"
+                } else {
+                    "not found on PATH"
+                };
+                if prompt_yes_no(&format!("  Monitor {name} ({tag})?"), detected) {
+                    chosen.insert(name.into(), "default".into());
+                }
+            }
+            if chosen.is_empty() {
+                detect_accounts()
+            } else {
+                chosen
+            }
+        } else {
+            detect_accounts()
+        };
+
         let clients = vec![random_token()?, random_token()?];
-        let accounts = detect_accounts();
         let cfg = json!({
             "host": host,
             "port": port,
@@ -569,19 +849,72 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
         println!("Created config: {}", config_path.display());
     }
 
-    if !no_service {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to determine quotabar executable path: {e}"))?;
-        #[cfg(not(windows))]
-        let exe = fs::canonicalize(&exe).unwrap_or(exe);
-        install_service(&exe, &data_dir)?;
+    if let Some(home) = user_home_dir() {
+        if accounts.contains_key("Claude") {
+            let settings_path = home.join(".claude").join("settings.json");
+            let should_hook = if interactive {
+                prompt_yes_no(
+                    &format!(
+                        "Configure Claude Code statusLine hook in {}?",
+                        settings_path.display()
+                    ),
+                    true,
+                )
+            } else {
+                cli_on_path("claude") || settings_path.is_file()
+            };
+            if should_hook {
+                let cmd = claude_status_command(&exe);
+                match configure_claude_status_line(&settings_path, &cmd) {
+                    Ok(msg) => println!("Claude Code statusLine hook: {msg}"),
+                    Err(err) => eprintln!("Warning: could not configure Claude Code hook: {err}"),
+                }
+            }
+        }
+
+        if interactive && accounts.contains_key("Codex") {
+            let hooks_path = home.join(".codex").join("hooks.json");
+            if prompt_yes_no(
+                &format!(
+                    "Configure Codex Stop hook for Cooking activity in {}?",
+                    hooks_path.display()
+                ),
+                false,
+            ) {
+                match configure_codex_stop_hook(&hooks_path, &exe, &data_dir) {
+                    Ok(msg) => println!("Codex Stop hook: {msg}"),
+                    Err(err) => eprintln!("Warning: could not configure Codex Stop hook: {err}"),
+                }
+            }
+        }
     }
 
+    if !no_service {
+        let install = if interactive {
+            prompt_yes_no("Install and start background service?", true)
+        } else {
+            true
+        };
+        if install {
+            install_service(&exe, &data_dir)?;
+        }
+    }
+
+    let pair_now = interactive
+        && cli_on_path("tailscale")
+        && prompt_yes_no(
+            "Expose privately via Tailscale Serve and show pairing QR code now?",
+            false,
+        );
+
     println!("Dashboard: http://127.0.0.1:{port}/");
-    println!(
-        "Next: run `quotabar pair` to expose via Tailscale Serve and show the pairing QR code."
-    );
-    Ok(())
+    println!("Check status anytime: `quotabar status` (or `quotabar status --live`).");
+    if !pair_now {
+        println!(
+            "Next: run `quotabar pair` to expose via Tailscale Serve and show the pairing QR code."
+        );
+    }
+    Ok(SetupResult { pair_now })
 }
 
 pub fn run_uninstall(args: &[String]) -> Result<(), String> {
@@ -590,7 +923,7 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--purge" => purge = true,
             "-h" | "--help" => {
-                println!("Usage: quotabar uninstall [--purge]\n\nStop and remove the user background service and QuotaBar Tailscale Serve route.\nPass --purge to also delete the data directory.");
+                println!("Usage: quotabar uninstall [--purge]\n\nStop and remove the user background service, Claude Code statusLine hook, and QuotaBar Tailscale Serve route.\nPass --purge to also delete the data directory.");
                 return Ok(());
             }
             other => {
@@ -611,6 +944,15 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
 
     uninstall_service(&data_dir);
     remove_tailscale_serve_if_owned(port);
+    if let Some(home) = user_home_dir() {
+        let settings_path = home.join(".claude").join("settings.json");
+        if remove_claude_status_line(&settings_path) {
+            println!(
+                "Removed Claude Code statusLine hook from {}",
+                settings_path.display()
+            );
+        }
+    }
 
     if purge {
         if data_dir.exists() {
@@ -924,5 +1266,58 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn claude_and_codex_hook_helpers() {
+        let dir =
+            std::env::temp_dir().join(format!("quotabar-hook-test-{}", random_token().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+
+        let msg = configure_claude_status_line(&settings, "quotabar claude-status").unwrap();
+        assert!(msg.contains("configured"));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["statusLine"]["command"], "quotabar claude-status");
+
+        // Idempotent on second call.
+        assert_eq!(
+            configure_claude_status_line(&settings, "quotabar claude-status").unwrap(),
+            "already configured"
+        );
+        // Removal cleans only statusLine and preserves other keys.
+        assert!(remove_claude_status_line(&settings));
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(v2["theme"], "dark");
+        assert!(v2.get("statusLine").is_none());
+
+        // Never overwrites or removes a user's custom statusLine.
+        fs::write(
+            &settings,
+            r#"{"statusLine":{"type":"command","command":"my-custom-bar"}}"#,
+        )
+        .unwrap();
+        assert!(
+            configure_claude_status_line(&settings, "quotabar claude-status")
+                .unwrap()
+                .contains("skipped")
+        );
+        assert!(!remove_claude_status_line(&settings));
+
+        // Codex Stop hook merges cleanly and is idempotent.
+        let hooks = dir.join("hooks.json");
+        let h1 =
+            configure_codex_stop_hook(&hooks, Path::new("/usr/local/bin/quotabar"), &dir).unwrap();
+        assert!(h1.contains("configured"));
+        assert_eq!(
+            configure_codex_stop_hook(&hooks, Path::new("/usr/local/bin/quotabar"), &dir).unwrap(),
+            "already configured"
+        );
+        let hv: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(hv["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

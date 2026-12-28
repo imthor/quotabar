@@ -153,7 +153,7 @@ else:
         assert res.returncode!=0, bad
 
     # 1. quotabar setup --no-service creates config without installing a background service.
-    nosvc=subprocess.run([binary,'setup','--no-service'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    nosvc=subprocess.run([binary,'setup','--yes','--no-service'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Created config:' in nosvc.stdout
     assert (data_dir.stat().st_mode & 0o777)==0o700
     assert (cfg_path.stat().st_mode & 0o777)==0o600
@@ -168,7 +168,7 @@ else:
     # Customize port to verify custom port propagates across setup, pair, and uninstall.
     cfg['port']=9191
     cfg_path.write_text(json.dumps(cfg))
-    setup_res=subprocess.run([binary,'setup'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    setup_res=subprocess.run([binary,'setup','--yes'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Using existing config:' in setup_res.stdout
     assert 'http://127.0.0.1:9191/' in setup_res.stdout
     assert json.loads(cfg_path.read_text())['clients']==cfg['clients']
@@ -250,6 +250,21 @@ else:
     purge=subprocess.run([binary,'uninstall','--purge'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Removed data directory:' in purge.stdout
     assert not data_dir.exists()
+
+    # 10b. quotabar setup --yes auto-configures Claude Code statusLine when claude is on PATH,
+    # and quotabar uninstall removes it while preserving other settings.json keys.
+    bin_script('claude','sys.exit(0)\n')
+    claude_settings=fake_home/'.claude'/'settings.json'
+    claude_settings.parent.mkdir(parents=True,exist_ok=True)
+    claude_settings.write_text(json.dumps(dict(theme='dark-ansi')))
+    c_setup=subprocess.run([binary,'setup','--yes','--no-service'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert 'Claude Code statusLine hook: configured' in c_setup.stdout
+    cs=json.loads(claude_settings.read_text())
+    assert cs['theme']=='dark-ansi' and 'claude-status' in cs['statusLine']['command']
+    c_uninst=subprocess.run([binary,'uninstall','--purge'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert 'Removed Claude Code statusLine hook' in c_uninst.stdout
+    cs_after=json.loads(claude_settings.read_text())
+    assert cs_after==dict(theme='dark-ansi')
 
     # 11. --help and --version work cleanly.
     help_res=subprocess.run([binary,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
