@@ -1,4 +1,8 @@
-# QuotaBar (`quotabar`)
+<p align="center">
+  <img src="mobile/icon.png" alt="QuotaBar logo" width="140" />
+</p>
+
+<h1 align="center">QuotaBar (<code>quotabar</code>)</h1>
 
 **QuotaBar** combines private quota windows from your own computers. A Rust binary (`quotabar`) serves a dashboard and a read-only API on IPv4 loopback. The Android app is an Expo React Native app with local Java modules for alarms, a widget and verified APK updates. The iPad dashboard runs in Safari, with an optional Swift shell for local reminders.
 

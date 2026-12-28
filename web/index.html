@@ -4,16 +4,19 @@
     name="viewport"
     content="width=device-width,initial-scale=1"
   /><title>QuotaBar</title
-  ><link rel="manifest" href="manifest.json" /><link
-    rel="stylesheet"
-    href="style.css"
-  />
+  ><link rel="icon" type="image/svg+xml" href="icon.svg" /><link
+    rel="manifest"
+    href="manifest.json"
+  /><link rel="stylesheet" href="style.css" />
   <body data-demo="DEMO_MODE">
     <nav></nav>
     <main>
       <header>
         <button id="refresh" aria-label="Refresh">↻</button>
-        <h1>QuotaBar</h1>
+        <div class="brand">
+          <img class="logo" src="icon.svg" alt="" width="34" height="34" />
+          <h1>QuotaBar</h1>
+        </div>
         <small id="status"></small>
       </header>
       <div id="view"></div>

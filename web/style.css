@@ -64,6 +64,18 @@ small,
 header {
   margin-bottom: 16px;
 }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brand h1 {
+  margin: 0;
+}
+.logo {
+  display: block;
+  flex-shrink: 0;
+}
 button,
 select,
 input {
