@@ -173,6 +173,14 @@ async function run() {
     ),
     { url: "https://mac.tail.ts.net", token: "tok" },
   );
+  const at = (port) =>
+    parsePairingCode(
+      `privatequota://pair?url=https%3A%2F%2Fmac.tail.ts.net${port}&token=tok`,
+    )?.url;
+  assert.equal(at("%3A8787"), "https://mac.tail.ts.net:8787");
+  assert.equal(at("%3A443%2F"), "https://mac.tail.ts.net");
+  assert.equal(at("%3A8787%2Fx"), undefined);
+  assert.equal(at("%3Aevil.com"), undefined);
   for (const bad of [
     "",
     "https://studio.tail123.ts.net",

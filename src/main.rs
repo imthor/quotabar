@@ -412,12 +412,16 @@ fn percent_encode(s: &str) -> String {
 }
 fn pairing_uri(raw_url: &str, token: &str) -> Result<String, &'static str> {
     let base = raw_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    let host = base.strip_prefix("https://").ok_or(
+    let base = base.strip_suffix(":443").unwrap_or(&base);
+    let address = base.strip_prefix("https://").ok_or(
         "URL must be a private Tailscale HTTPS origin (https://<device>.<tailnet>.ts.net)",
     )?;
-    if !host
-        .strip_suffix(".ts.net")
-        .is_some_and(|h| h.contains('.'))
+    let (host, port) = address.split_once(':').unwrap_or((address, "443"));
+    if !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().unwrap_or(0) == 0
+        || !host
+            .strip_suffix(".ts.net")
+            .is_some_and(|h| h.contains('.'))
         || !host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
@@ -434,7 +438,7 @@ fn pairing_uri(raw_url: &str, token: &str) -> Result<String, &'static str> {
     }
     Ok(format!(
         "privatequota://pair?url={}&token={}",
-        percent_encode(&base),
+        percent_encode(base),
         percent_encode(token.trim())
     ))
 }
@@ -1283,6 +1287,9 @@ fn main() {
             raw_url.trim().trim_end_matches('/').to_ascii_lowercase()
         );
         println!("{}", render_qr(&uri));
+        if raw_url.matches(':').count() > 1 {
+            println!("This address has a port. The Android app needs version 0.3.1 or later.");
+        }
         println!("Scan in QuotaBar -> Devices -> Scan QR code. Keep this terminal private.");
         return;
     }
@@ -1794,6 +1801,12 @@ mod tests {
             )
         );
         assert!(render_qr(&uri).contains('█'));
+        let port = |p: &str| pairing_uri(&format!("https://studio.tail123.ts.net:{p}"), "tok");
+        assert!(port("8787").unwrap().contains(".ts.net%3A8787&"));
+        assert!(port("443").unwrap().contains(".ts.net&"));
+        for bad in ["", "0", "70000", "+80", "80:80", "80/x"] {
+            assert!(port(bad).is_err(), "{bad}");
+        }
         assert!(pairing_uri("http://studio.tail123.ts.net", "tok").is_err());
         assert!(pairing_uri("https://foo.ts.net", "tok").is_err());
         assert!(pairing_uri("https://example.com", "tok").is_err());

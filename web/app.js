@@ -468,9 +468,11 @@
         if (error) error.textContent = text;
       },
       button = e.target.querySelector(".primary");
-    let url = $("#url").value.trim().replace(/\/+$/, "");
+    let url = $("#url")
+      .value.trim()
+      .replace(/(:443)?\/*$/, "");
     if (!native && url === location.origin) url = "";
-    else if (!/^https:\/\/[a-z0-9.-]+\.ts\.net$/i.test(url))
+    else if (!/^https:\/\/[a-z0-9.-]+\.ts\.net(:\d{1,5})?$/i.test(url))
       return fail("Enter an address like https://device.tailnet.ts.net");
     if (hosts.some((h) => h.url === url))
       return fail("This device is already added");

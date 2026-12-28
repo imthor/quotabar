@@ -34,7 +34,7 @@ Open `http://127.0.0.1:8787/` and enter the token from `quotabar token`.
 
 Other devices connect through [Tailscale](https://tailscale.com/docs/reference/tailscale-cli/serve), so nothing is public.
 
-- **Android:** install the [app](mobile/README.md), run `quotabar pair` on your computer, then scan the code from **Devices**.
+- **Android:** install the [app](mobile/README.md), run `quotabar pair` on your computer, then scan the code from **Devices**. If another app already uses your computer's Tailscale address, QuotaBar adds a port to its own, such as `:8787`.
 - **iPad:** open your computer's Tailscale HTTPS address in Safari, then choose **Share → Add to Home Screen**. For reset notifications, build the app in `ios` with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and add `"null"` to `origins` in the config. That lets other local pages ask for access too, so keep your tokens private.
 
 ## Several computers

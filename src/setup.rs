@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
     io::{self, BufRead as _, IsTerminal as _, Write as _},
@@ -83,6 +83,16 @@ fn detect_host() -> String {
     "QuotaBar".to_string()
 }
 
+/// The Tailscale command. The Mac app contains it but does not add it to PATH,
+/// and a shell alias for it is invisible here.
+fn tailscale() -> Option<String> {
+    if cli_on_path("tailscale") {
+        return Some("tailscale".into());
+    }
+    let app = std::env::var("QUOTABAR_TAILSCALE_APP")
+        .unwrap_or_else(|_| "/Applications/Tailscale.app/Contents/MacOS/Tailscale".into());
+    (cfg!(target_os = "macos") && is_executable(Path::new(&app))).then_some(app)
+}
 fn cli_on_path(name: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
@@ -986,7 +996,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
     }
 
     let pair_now = interactive
-        && cli_on_path("tailscale")
+        && tailscale().is_some()
         && prompt_yes_no(
             "Expose privately via Tailscale Serve and show pairing QR code now?",
             false,
@@ -1117,49 +1127,77 @@ pub fn parse_tailscale_status(raw: &str) -> Result<String, String> {
     Ok(format!("https://{dns}"))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct ServeState {
-    pub root_proxy: Option<String>,
-    pub funnel_443: bool,
+/// What Tailscale Serve already does on this computer, by HTTPS port.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ServeState {
+    /// Where "/" leads.
+    roots: BTreeMap<u16, String>,
+    /// Ports that anything uses, including other paths.
+    used: BTreeSet<u16>,
+    /// Ports open to the public internet.
+    public: BTreeSet<u16>,
+    /// Ports that Serve can't add a page to, because they forward raw TCP.
+    raw: BTreeSet<u16>,
 }
-
-pub fn parse_serve_status(raw: &str) -> ServeState {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
-        return ServeState {
-            root_proxy: None,
-            funnel_443: false,
-        };
-    };
-    let funnel_443 = v
-        .get("AllowFunnel")
-        .and_then(|f| f.as_object())
-        .is_some_and(|m| {
-            m.iter()
-                .any(|(k, val)| k.ends_with(":443") && val.as_bool() == Some(true))
-        });
-    let mut root_proxy = None;
-    if let Some(web) = v.get("Web").and_then(|w| w.as_object()) {
-        for (host_port, entry) in web {
-            if host_port.ends_with(":443") {
-                if let Some(handler) = entry.get("Handlers").and_then(|h| h.get("/")) {
-                    if let Some(proxy) = handler.get("Proxy").and_then(|p| p.as_str()) {
-                        root_proxy = Some(proxy.trim_end_matches('/').to_string());
-                    } else {
-                        root_proxy = Some(handler.to_string());
-                    }
-                    break;
+impl ServeState {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let v: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("Invalid JSON from `tailscale serve status --json`: {e}"))?;
+        let mut state = Self::default();
+        state.add(&v);
+        // Commands still open in a terminal are listed apart.
+        for session in v["Foreground"].as_object().into_iter().flatten() {
+            state.add(session.1);
+        }
+        Ok(state)
+    }
+    fn add(&mut self, v: &Value) {
+        let entries = |name: &str| v[name].as_object().into_iter().flatten();
+        let port = |key: &str| key.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        for (key, tcp) in entries("TCP") {
+            if let Some(port) = port(key) {
+                self.used.insert(port);
+                if tcp["HTTPS"] != true {
+                    self.raw.insert(port);
                 }
             }
         }
+        for (key, site) in entries("Web") {
+            let Some(port) = port(key) else { continue };
+            self.used.insert(port);
+            if let Some(root) = site["Handlers"].get("/") {
+                let target = match root["Proxy"].as_str() {
+                    Some(proxy) => proxy.trim_end_matches('/').into(),
+                    None => root.to_string(),
+                };
+                self.roots.insert(port, target);
+            }
+        }
+        for (key, on) in entries("AllowFunnel") {
+            if let (Some(port), Some(true)) = (port(key), on.as_bool()) {
+                self.used.insert(port);
+                self.public.insert(port);
+            }
+        }
     }
-    ServeState {
-        root_proxy,
-        funnel_443,
+    fn port_of(&self, target: &str) -> Option<u16> {
+        let mut ports = self.roots.iter().filter(|(_, t)| *t == target);
+        ports.next().map(|(port, _)| *port)
+    }
+    /// The plain address when it is free, or else the first unused port from `first`.
+    fn free_port(&self, first: u16) -> Option<u16> {
+        let taken =
+            self.roots.contains_key(&443) || self.public.contains(&443) || self.raw.contains(&443);
+        if !taken {
+            return Some(443);
+        }
+        (first..=first.saturating_add(20)).find(|port| !self.used.contains(port))
     }
 }
 
 fn remove_tailscale_serve_if_owned(port: u16) {
-    let Ok(out) = Command::new("tailscale")
+    let program = tailscale().unwrap_or_else(|| "tailscale".into());
+    let Ok(out) = Command::new(&program)
         .args(["serve", "status", "--json"])
         .output()
     else {
@@ -1169,16 +1207,17 @@ fn remove_tailscale_serve_if_owned(port: u16) {
         return;
     }
     let target = format!("http://127.0.0.1:{port}");
-    let state = parse_serve_status(&String::from_utf8_lossy(&out.stdout));
-    if state.root_proxy.as_deref() == Some(target.as_str()) {
-        if let Ok(off) = Command::new("tailscale")
-            .args(["serve", "--https=443", "--set-path=/", "off"])
-            .output()
-        {
-            if off.status.success() {
-                println!("Removed Tailscale Serve route for {target}");
-            }
-        }
+    let Ok(state) = ServeState::parse(&String::from_utf8_lossy(&out.stdout)) else {
+        return;
+    };
+    let Some(https) = state.port_of(&target) else {
+        return;
+    };
+    let removed = Command::new(&program)
+        .args(["serve", &format!("--https={https}"), "--set-path=/", "off"])
+        .output();
+    if removed.is_ok_and(|off| off.status.success()) {
+        println!("Removed Tailscale Serve route for {target}");
     }
 }
 
@@ -1227,55 +1266,52 @@ fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<(
     }
 }
 
+/// Shares QuotaBar on the tailnet and returns its address. Leaves other routes alone.
 pub fn ensure_tailscale_serve(port: u16) -> Result<String, String> {
-    let status = Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .map_err(|_| {
+    let program = tailscale().unwrap_or_else(|| "tailscale".into());
+    let ask = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&program).args(args).output().map_err(|_| {
             "Could not run `tailscale`. Install Tailscale or pass an explicit URL: quotabar pair https://<device>.<tailnet>.ts.net"
                 .to_string()
         })?;
-    if !status.status.success() {
-        let err = String::from_utf8_lossy(&status.stderr);
-        return Err(format!("`tailscale status --json` failed: {}", err.trim()));
-    }
-    let url = parse_tailscale_status(&String::from_utf8_lossy(&status.stdout))?;
-    let target = format!("http://127.0.0.1:{port}");
-
-    let mut already_configured = false;
-    if let Ok(serve_status) = Command::new("tailscale")
-        .args(["serve", "status", "--json"])
-        .output()
-    {
-        if serve_status.status.success() {
-            let state = parse_serve_status(&String::from_utf8_lossy(&serve_status.stdout));
-            if state.funnel_443 {
-                return Err(
-                    "Tailscale Funnel is enabled on :443, which would expose QuotaBar to the public internet. Disable Funnel first (`tailscale funnel --https=443 off`)."
-                        .into(),
-                );
-            }
-            if let Some(existing) = state.root_proxy {
-                if existing == target {
-                    already_configured = true;
-                } else {
-                    return Err(format!(
-                        "Tailscale Serve on :443 is already bound to {existing}. Remove it first or pass an explicit URL: quotabar pair {url}"
-                    ));
-                }
-            }
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(format!(
+                "`tailscale {}` failed: {}",
+                args.join(" "),
+                err.trim()
+            ))
         }
-    }
-
-    if !already_configured {
-        run_with_timeout(
-            "tailscale",
-            &["serve", "--bg", &target],
-            Duration::from_secs(15),
-        )?;
-    }
-
-    Ok(url)
+    };
+    let url = parse_tailscale_status(&ask(&["status", "--json"])?)?;
+    let state = ServeState::parse(&ask(&["serve", "status", "--json"])?)?;
+    let target = format!("http://127.0.0.1:{port}");
+    let https = match state.port_of(&target) {
+        Some(https) if state.public.contains(&https) => {
+            return Err(format!(
+                "Tailscale Funnel exposes QuotaBar to the public internet. Turn it off first: tailscale funnel --https={https} off"
+            ));
+        }
+        Some(https) => https,
+        None => {
+            let https = state
+                .free_port(port)
+                .ok_or("Tailscale Serve has no free port near QuotaBar's. Remove a route first.")?;
+            let flag = format!("--https={https}");
+            let mut args = vec!["serve", "--bg", &target];
+            if https != 443 {
+                args.insert(2, &flag);
+            }
+            run_with_timeout(&program, &args, Duration::from_secs(15))?;
+            https
+        }
+    };
+    Ok(match https {
+        443 => url,
+        _ => format!("{url}:{https}"),
+    })
 }
 
 #[cfg(test)]
@@ -1301,29 +1337,33 @@ mod tests {
 
     #[test]
     fn serve_status_parsing() {
-        assert_eq!(
-            parse_serve_status("{}"),
-            ServeState {
-                root_proxy: None,
-                funnel_443: false
-            }
+        let parse = |raw: &str| ServeState::parse(raw).unwrap();
+        let quotabar = "http://127.0.0.1:8787";
+        assert_eq!(parse("{}"), ServeState::default());
+        assert_eq!(parse("null").free_port(8787), Some(443));
+        assert!(ServeState::parse("oops").is_err());
+
+        // Another app has the plain address, and a second one the next choice.
+        let busy = parse(
+            r#"{"TCP":{"443":{"HTTPS":true},"8787":{"HTTPS":true}},
+                "Web":{"a.b.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000/"}}},
+                       "a.b.ts.net:8787":{"Handlers":{"/x":{"Path":"/tmp"}}}}}"#,
         );
-        let active = r#"{"Web":{"studio.tail123.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}}}"#;
-        assert_eq!(
-            parse_serve_status(active),
-            ServeState {
-                root_proxy: Some("http://127.0.0.1:8787".into()),
-                funnel_443: false
-            }
-        );
-        let funnel = r#"{"AllowFunnel":{"studio.tail123.ts.net:443":true},"Web":{"studio.tail123.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000/"}}}}}"#;
-        assert_eq!(
-            parse_serve_status(funnel),
-            ServeState {
-                root_proxy: Some("http://127.0.0.1:3000".into()),
-                funnel_443: true
-            }
-        );
+        assert_eq!(busy.port_of("http://127.0.0.1:3000"), Some(443));
+        assert_eq!(busy.port_of(quotabar), None);
+        assert_eq!(busy.free_port(8787), Some(8788));
+
+        // Other paths leave the plain address free. Funnel and raw TCP do not.
+        let path = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"a.b.ts.net:443":{"Handlers":{"/x":{"Path":"/tmp"}}}}}"#;
+        assert_eq!(parse(path).free_port(8787), Some(443));
+        let funnel = parse(r#"{"AllowFunnel":{"a.b.ts.net:443":true}}"#);
+        assert_eq!(funnel.free_port(8787), Some(8787));
+        let raw = parse(r#"{"TCP":{"443":{"TCPForward":"127.0.0.1:22"}}}"#);
+        assert_eq!(raw.free_port(8787), Some(8787));
+
+        // Ours is found again on any port, also while a terminal holds it open.
+        let ours = r#"{"Foreground":{"1":{"Web":{"a.b.ts.net:9000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}}}}}"#;
+        assert_eq!(parse(ours).port_of(quotabar), Some(9000));
     }
 
     #[test]

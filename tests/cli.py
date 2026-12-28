@@ -104,6 +104,7 @@ with tempfile.TemporaryDirectory() as sandbox:
     log_file=base/'calls.log'
     serve_state=base/'serve_target.txt'
     ts_mode=base/'ts_mode.txt'
+    tmp_app=base/'Tailscale'
 
     def bin_script(name,body):
         f=fake_bin/name
@@ -134,23 +135,26 @@ if args==['status','--json']:
     else:
         print(json.dumps({{"BackendState":"Running","CertDomains":["studio.tail999.ts.net"],"Self":{{"DNSName":"Studio.Tail999.ts.net."}}}}))
 elif args==['serve','status','--json']:
-    if mode=='funnel':
-        print(json.dumps({{"AllowFunnel":{{"studio.tail999.ts.net:443":True}},"Web":{{"studio.tail999.ts.net:443":{{"Handlers":{{"/grafana":{{"Proxy":"http://127.0.0.1:3001"}}}}}}}}}}))
-    elif state.exists() and state.read_text().strip():
-        target=state.read_text().strip()
-        print(json.dumps({{"Web":{{"studio.tail999.ts.net:443":{{"Handlers":{{"/":{{"Proxy":target}},"/grafana":{{"Proxy":"http://127.0.0.1:3001"}}}}}}}}}}))
-    else:
-        print('{{}}')
-elif len(args)==3 and args[:2]==['serve','--bg']:
-    state.write_text(args[2])
-elif args==['serve','--https=443','--set-path=/','off']:
-    state.unlink(missing_ok=True)
+    routes=json.loads(state.read_text()) if state.exists() else {{}}
+    host='studio.tail999.ts.net:'
+    web={{host+p:{{"Handlers":{{"/":{{"Proxy":t}}}}}} for p,t in routes.items()}}
+    web.setdefault(host+'443',{{"Handlers":{{}}}})['Handlers']['/grafana']={{"Proxy":"http://127.0.0.1:3001"}}
+    print(json.dumps({{"Web":web,"AllowFunnel":{{host+p:True for p in routes}} if mode=='funnel' else {{}}}}))
+elif args[:2]==['serve','--bg']:
+    routes=json.loads(state.read_text()) if state.exists() else {{}}
+    port=args[2].removeprefix('--https=') if len(args)==4 else '443'
+    state.write_text(json.dumps({{**routes,port:args[-1]}}))
+elif args[0]=='serve' and args[2:]==['--set-path=/','off']:
+    routes=json.loads(state.read_text())
+    del routes[args[1].removeprefix('--https=')]
+    state.write_text(json.dumps(routes)) if routes else state.unlink()
 else:
     sys.stderr.write('unexpected tailscale args: ' + str(args))
     sys.exit(1)
 ''')
 
-    env={**os.environ,'HOME':str(fake_home),'PATH':str(fake_bin)}
+    # Never reach the real Tailscale app on the Mac that runs these tests.
+    env={**os.environ,'HOME':str(fake_home),'PATH':str(fake_bin),'QUOTABAR_TAILSCALE_APP':str(tmp_app)}
     data_dir=fake_home/'.local'/'share'/'quotabar'
     cfg_path=data_dir/'config.json'
 
@@ -218,11 +222,14 @@ else:
     assert 'out of range' in bad_idx.stderr
     assert not serve_state.exists()
 
-    # 4. Funnel enabled on :443 is blocked; stopped Tailscale and missing tailscale fail cleanly.
+    routes=lambda:json.loads(serve_state.read_text())
+
+    # 4. A public QuotaBar route is blocked; stopped Tailscale and missing tailscale fail cleanly.
     ts_mode.write_text('funnel')
+    serve_state.write_text(json.dumps({'443':'http://127.0.0.1:9191'}))
     funnel_res=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True)
     assert funnel_res.returncode!=0 and 'Funnel' in funnel_res.stderr
-    assert not serve_state.exists()
+    serve_state.unlink()
 
     ts_mode.write_text('stopped')
     stopped_res=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True)
@@ -230,6 +237,12 @@ else:
 
     no_ts=subprocess.run([binary,'pair'],cwd=empty_cwd,env={**env,'PATH':''},text=True,capture_output=True)
     assert no_ts.returncode!=0 and 'Could not run `tailscale`' in no_ts.stderr
+    if sys.platform=='darwin':
+        # The Mac app's own command is used when none is on PATH.
+        tmp_app.symlink_to(fake_bin/'tailscale')
+        app_only=subprocess.run([binary,'pair'],cwd=empty_cwd,env={**env,'PATH':''},text=True,capture_output=True)
+        assert 'not connected' in app_only.stderr, app_only.stderr
+        tmp_app.unlink()
     ts_mode.write_text('ok')
 
     # 5. Zero-arg quotabar pair from empty cwd uses default data dir, custom port, auto-detects Tailscale, and runs serve --bg.
@@ -237,7 +250,7 @@ else:
     assert 'Pairing QR for TestBox (client #0) · https://studio.tail999.ts.net' in pair0.stdout
     assert '█' in pair0.stdout
     assert cfg['clients'][0] not in pair0.stdout
-    assert serve_state.read_text().strip()=='http://127.0.0.1:9191'
+    assert routes()=={'443':'http://127.0.0.1:9191'}
 
     # 6. quotabar pair 1 reuses existing serve route without re-running serve --bg.
     calls_before=log_file.read_text().count('tailscale serve --bg')
@@ -245,12 +258,13 @@ else:
     assert 'Pairing QR for TestBox (client #1) · https://studio.tail999.ts.net' in pair1.stdout
     assert log_file.read_text().count('tailscale serve --bg')==calls_before
 
-    # 7. Zero-arg quotabar pair refuses to overwrite an unrelated :443 serve target.
-    serve_state.write_text('http://127.0.0.1:3000')
-    conflict=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True)
-    assert conflict.returncode!=0
-    assert 'already bound to http://127.0.0.1:3000' in conflict.stderr
-    serve_state.write_text('http://127.0.0.1:9191')
+    # 7. With the plain address taken, pair leaves it alone, uses its own port, and finds it again.
+    other={'443':'http://127.0.0.1:3000'}
+    serve_state.write_text(json.dumps(other))
+    for _ in range(2):
+        own=subprocess.run([binary,'pair'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+        assert 'https://studio.tail999.ts.net:9191\n' in own.stdout and '0.3.1' in own.stdout
+        assert routes()=={**other,'9191':'http://127.0.0.1:9191'}
 
     # 8. record and codex-stop fall back to default data dir when run from empty cwd.
     subprocess.run([binary,'record','Codex','1'*32],cwd=empty_cwd,env=env,check=True)
@@ -285,8 +299,8 @@ else:
     assert json.loads(codex_hooks.read_text())==dict(hooks=dict(Stop=[entry('mine')]))
     assert not grok_hooks.exists()
     assert cfg_path.is_file()
-    assert not serve_state.exists()
-    assert 'tailscale serve --https=443 --set-path=/ off' in log_file.read_text()
+    assert routes()==other
+    assert 'tailscale serve --https=9191 --set-path=/ off' in log_file.read_text()
     if sys.platform=='darwin':
         assert not (fake_home/'Library'/'LaunchAgents'/'app.privatequota.plist').exists()
         assert 'launchctl bootout gui/' in log_file.read_text()

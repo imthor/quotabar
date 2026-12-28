@@ -11,8 +11,12 @@ const {
   sample,
   seriesPath,
 } = require("./model");
-const ADDRESS = /^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.ts\.net$/;
-const address = (text) => text.trim().toLowerCase().replace(/\/+$/, "");
+const ADDRESS = /^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.ts\.net(:\d{1,5})?$/;
+const address = (text) =>
+  text
+    .trim()
+    .toLowerCase()
+    .replace(/(:443)?\/*$/, "");
 const validRow = (r) =>
   typeof r?.provider === "string" &&
   typeof r.account === "string" &&
