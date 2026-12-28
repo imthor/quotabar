@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/mobile/icon.png" alt="QuotaBar logo" width="120" />
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/mobile/icon.png" alt="QuotaBar logo" width="420" />
 </p>
 
 # QuotaBar <a href="https://crates.io/crates/quotabar"><img src="https://img.shields.io/crates/v/quotabar" alt="Crates.io"></a> <a href="https://github.com/imthor/quotabar/actions/workflows/release.yml"><img src="https://github.com/imthor/quotabar/actions/workflows/release.yml/badge.svg" alt="Release"></a>
