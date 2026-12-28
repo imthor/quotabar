@@ -667,7 +667,9 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)]) -> String {
         label_width = label_width.max(format!("{m} ({p})").chars().count());
     }
     label_width = label_width.min(34);
-    let line_width = (label_width + 40).max(56);
+    // Where "resets in" starts after the label, bar and percentage. The state lines up with it.
+    let last_column = label_width + 32;
+    let line_width = last_column + 16;
     let _ = writeln!(&mut out, "QuotaBar · {host}");
     let _ = writeln!(&mut out, "{}", "─".repeat(line_width));
     if rows.is_empty() {
@@ -690,7 +692,7 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)]) -> String {
             format!("{status} · {age}")
         };
         let header = format!("{provider} ({account})");
-        let pad = line_width.saturating_sub(header.chars().count() + state.chars().count());
+        let pad = last_column.saturating_sub(header.chars().count());
         let _ = writeln!(&mut out, "{header}{}{state}", " ".repeat(pad.max(2)));
 
         let windows = row["windows"].as_array();
@@ -1491,6 +1493,17 @@ mod tests {
         assert!(rendered.contains("ok · 2m ago"));
         assert!(rendered.contains("[████████████████░░░░]  80%  resets in 42m"));
         assert!(rendered.contains("resets in 2d 4h"));
+        let column = |line: &str, text: &str| line.find(text).map(|i| line[..i].chars().count());
+        let states: Vec<_> = rendered
+            .lines()
+            .filter_map(|l| column(l, "ok · "))
+            .collect();
+        let resets: Vec<_> = rendered
+            .lines()
+            .filter_map(|l| column(l, "resets in"))
+            .collect();
+        assert!(!states.is_empty() && !resets.is_empty());
+        assert!(states.iter().chain(&resets).all(|c| *c == resets[0]));
         assert!(rendered.contains("Claude (default)"));
         assert!(rendered.contains("Top models (30d)"));
         assert!(rendered.contains("Opus (Claude)"));
