@@ -11,7 +11,7 @@ use std::{
 use wait_timeout::ChildExt;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -536,7 +536,7 @@ pub fn remove_stop_hook(hooks_path: &Path, markers: &[&str]) -> bool {
 fn current_uid(path: &Path) -> u32 {
     fs::metadata(path)
         .or_else(|_| fs::metadata(home_dir().unwrap_or_else(|_| PathBuf::from("."))))
-        .map(|m| m.uid())
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
         .unwrap_or(0)
 }
 
@@ -1460,12 +1460,19 @@ mod tests {
         #[cfg(unix)]
         {
             assert!(fs::symlink_metadata(&edited).unwrap().is_symlink());
-            assert_eq!(fs::metadata(&real).unwrap().mode() & 0o777, 0o640);
+            assert_eq!(
+                fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
         }
         replace_file(&dir.join("private.json"), "{}", true).unwrap();
         #[cfg(unix)]
         assert_eq!(
-            fs::metadata(dir.join("private.json")).unwrap().mode() & 0o777,
+            fs::metadata(dir.join("private.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         assert!(!fs::read_dir(&dir).unwrap().any(|f| f
