@@ -7,9 +7,9 @@ with tempfile.TemporaryDirectory() as cwd:
     with socket.socket() as s:
         s.bind(('127.0.0.1',0))
         port=s.getsockname()[1]
-    (Path(cwd)/'config.json').write_text(json.dumps(dict(port=port,host='Studio',clients=[token],accounts={'Grok Build':'work'})))
+    (Path(cwd)/'config.json').write_text(json.dumps(dict(port=port,host='Studio',clients=[token],accounts={'Other':'work'})))
     for _ in range(2):
-        subprocess.run([binary,'record','Grok Build','a'*32],cwd=cwd,check=True)
+        subprocess.run([binary,'record','Other','a'*32],cwd=cwd,check=True)
     p=subprocess.Popen([binary],cwd=cwd)
     try:
         for _ in range(80):

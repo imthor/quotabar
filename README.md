@@ -17,9 +17,10 @@ The blocked demo has simultaneous short resets in 42 minutes. Antigravity can re
 ## Quick setup (one collector per computer)
 
 1. Install via `cargo binstall quotabar`, `cargo install quotabar`, or build with `cargo build --release --locked`.
-2. Run `quotabar setup`. This creates a private data directory (`~/.local/share/quotabar` on macOS/Linux, `%LOCALAPPDATA%\quotabar` on Windows; mode `700` with `config.json` mode `600` on Unix), generates random 64-hex client tokens, detects installed CLIs (`codex`, `agy`), and installs and starts the user background service (LaunchAgent on macOS, systemd user service on Linux, Task Scheduler job on Windows). Re-running `quotabar setup` preserves your existing `config.json`.
-3. Authenticate supported CLIs locally as the service user. To pair a phone over Tailscale, run `quotabar pair` (no arguments): it detects your Tailscale MagicDNS hostname, runs `tailscale serve --bg http://127.0.0.1:<port>`, and prints a pairing QR code to scan in **QuotaBar → Devices → Scan QR code**. Pass a client index (`quotabar pair 1`) for a second device, or an explicit URL (`quotabar pair https://<device>.<tailnet>.ts.net [client-index]`).
-4. To stop and remove the background service (and any Tailscale Serve route pointing to QuotaBar), run `quotabar uninstall`. Pass `--purge` to also delete the data directory.
+2. Run `quotabar setup`. This creates a private data directory (`~/.local/share/quotabar` on macOS/Linux, `%LOCALAPPDATA%\quotabar` on Windows; mode `700` with `config.json` mode `600` on Unix), generates random 64-hex client tokens, detects installed CLIs (`codex`, `agy`, `claude`, `grok`), and installs and starts the user background service (LaunchAgent on macOS, systemd user service on Linux, Task Scheduler job on Windows). Re-running `quotabar setup` preserves your existing `config.json`.
+3. Check your quotas directly in the terminal anytime with `quotabar status` (add `--live` to poll CLIs immediately, or `--json` for machine-readable output), or open the local web dashboard at `http://127.0.0.1:8787/`.
+4. Authenticate supported CLIs locally as the service user. To pair a phone over Tailscale, run `quotabar pair` (no arguments): it detects your Tailscale MagicDNS hostname, runs `tailscale serve --bg http://127.0.0.1:<port>`, and prints a pairing QR code to scan in **QuotaBar → Devices → Scan QR code**. Pass a client index (`quotabar pair 1`) for a second device, or an explicit URL (`quotabar pair https://<device>.<tailnet>.ts.net [client-index]`).
+5. To stop and remove the background service (and any Tailscale Serve route pointing to QuotaBar), run `quotabar uninstall`. Pass `--purge` to also delete the data directory.
 
 ### Manual configuration & security notes
 
@@ -33,8 +34,9 @@ The blocked demo has simultaneous short resets in 42 minutes. Antigravity can re
 
 - **Codex** uses [App Server](https://developers.openai.com/codex/app-server/) over stdio, initializes, then calls `account/rateLimits/read`. It normalizes primary and secondary windows from the limit map or the single legacy limit. CLI authentication stays on the machine.
 - **Antigravity** runs [agy usage --json](https://antigravity.google/docs/cli/commands/usage/) on a supporting version (try 1.5.22 or later). It accepts grouped or top-level fractional buckets under `command.data`. Count-only output, missing fields, incompatible sign-ins or changed schema may yield unknown. No model prompts, private APIs or token extraction.
-- **Grok Build** is unsupported until a documented machine-readable quota interface can be verified. The sample weekly window is fictional. No inference is made about bot or chat quotas. Claude and other unknown names also show unsupported.
-- The collector samples every five minutes. Each supported CLI gets one worker, a 12-second read deadline, a 512 KiB output cap, and exponential retry up to one hour. Failed reads keep prior reset metadata labeled unknown. History holds 30 days of normalized snapshots. Estimated burn uses positive changes within an unchanged reset window and is separate from activity.
+- **Grok Build** uses `grok agent stdio` over ACP JSON-RPC (`initialize`, then `_x.ai/billing`), normalizing `creditUsagePercent`, `currentPeriod`, and `subscription_tier` without scraping web APIs or extracting credentials.
+- **Claude** uses Claude Code's native `statusLine` JSON hook (`quotabar claude-status`), reading only `rate_limits.five_hour` and `rate_limits.seven_day` from `stdin`, discarding all other fields, and writing normalized windows into `quota.db` while printing a compact status line (`5h 76% · 7d 70%`). Never reads Keychain, OAuth tokens, or transcripts. Other unknown provider names show `unsupported`.
+- The collector samples every five minutes. Each supported CLI gets one worker, a 30-second read deadline, a 512 KiB output cap, and exponential retry up to one hour. Failed reads keep prior reset metadata labeled unknown. History holds 30 days of normalized snapshots. Estimated burn uses positive changes within an unchanged reset window and is separate from activity.
 - **Cooking** counts explicit completed runs. A trusted local completion hook or wrapper can execute `quotabar record Codex 0123456789abcdef0123456789abcdef` from the private directory, replacing the example with a stable opaque 32-hex event ID for that completion. Use the exact configured provider name. On retries or mirrored hooks reuse the ID. Generate a new random ID for each distinct completion, never derive it from prompts or paths. For example, after one successful command use `./quotabar record Codex "$(openssl rand -hex 16)"`. Nothing automatically scans logs. Without a completion integration the run count is unavailable. Events hold provider, alias, ID and completion time only. Clients deduplicate across hosts, group by local time and mark missing days as no data. Activity reads the most recent 50,000 events per account within 366 days. Old events are pruned on polling.
 
 ## Background start
@@ -70,6 +72,16 @@ Safari caches the shell and snapshots after an online visit. A closed PWA cannot
 All `GET /api/v1/{health,snapshot,history,activity}` calls require `Authorization: Bearer <token>`. Responses have schema 1, host, Unix time in seconds, demo marker and data array. History takes optional provider, account, bucket and days (1–30, default 7). Use simple URL-safe aliases. No remote edits, command execution or CORS wildcard.
 
 For local verification use Rust with rustfmt and clippy, Node 22+, JDK 17+, Python 3 and Playwright. Run `python3 -m pip install playwright`, `python3 -m playwright install chromium`, then `./test.sh` on Linux or macOS. Set BROWSER to a Chromium executable if necessary. The CLI integration test supplies isolated stand-ins. No live account is used. CI also builds the collector on three operating systems, Expo on Android and the iPad simulator target.
+
+### Optional Claude Code statusLine hook
+
+To feed Claude Code's native `rate_limits` into QuotaBar without touching credentials or transcripts, add `"Claude": "default"` to `accounts` in your `config.json` (done automatically by `quotabar setup` when `claude` is on `PATH`) and configure `statusLine` in `~/.claude/settings.json`:
+
+```json
+{"statusLine":{"type":"command","command":"quotabar claude-status"}}
+```
+
+The handler selects only `rate_limits.five_hour` and `rate_limits.seven_day`, discards every other field, writes a normalized sample to `quota.db`, and prints a concise summary (e.g. `5h 76% · 7d 70%`) for Claude Code's status bar.
 
 ### Optional Codex completion hook
 

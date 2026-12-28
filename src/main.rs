@@ -108,7 +108,10 @@ fn query(c: &Connection, cfg: &Config, path: &str, demo: &str) -> Value {
                 found = true;
             }
             if !history && !found {
-                let supported = matches!(p.as_str(), "Antigravity" | "Codex");
+                let supported = matches!(
+                    p.as_str(),
+                    "Antigravity" | "Codex" | "Claude" | "Grok Build"
+                );
                 let last:Option<(i64,String)>=c.query_row("SELECT t,data FROM samples WHERE p=? AND a=? AND data!='null' ORDER BY t DESC LIMIT 1",[p,a],|r|Ok((r.get(0)?,r.get(1)?))).ok();
                 let (at, w) = last.unwrap_or((0, "[]".into()));
                 data.push(json!({"provider":p,"account":a,"observed":at,"windows":serde_json::from_str::<Value>(&w).unwrap(),"status":if !supported{"unsupported"}else if failed{"error"}else{"unavailable"}}));
@@ -246,18 +249,218 @@ fn codex_stop(directory: &std::path::Path) -> Option<()> {
     .ok()?;
     Some(())
 }
+// Deserialize only rate_limits from Claude Code statusLine JSON. Discard every other field.
+fn claude_status(directory: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct Payload {
+        rate_limits: Value,
+    }
+    let payload: Payload =
+        serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
+    let rows = adapters::parse("Claude", &json!({"rate_limits": payload.rate_limits}))?;
+    let cfg: Config =
+        serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
+    let alias = cfg.accounts.get("Claude")?;
+    let conn = Connection::open(directory.join("quota.db")).ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+ CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
+ CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,PRIMARY KEY(p,a,id));
+ CREATE INDEX IF NOT EXISTS chronological ON events(t);",
+    )
+    .ok()?;
+    save(&conn, "Claude", alias, now(), &json!(rows)).ok()?;
+    let parts: Vec<String> = rows
+        .iter()
+        .filter_map(|w| {
+            let short = match w["id"].as_str()? {
+                "short" => "5h",
+                "weekly" => "7d",
+                other => other,
+            };
+            let left = w["left"].as_f64()?.round() as i64;
+            Some(format!("{short} {left}%"))
+        })
+        .collect();
+    Some(parts.join(" · "))
+}
+fn format_countdown(secs: i64) -> String {
+    if secs <= 0 {
+        return "now".into();
+    }
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+fn format_age(now_ts: i64, observed: i64) -> String {
+    if observed <= 0 {
+        return String::new();
+    }
+    let diff = (now_ts - observed).max(0);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86400)
+    }
+}
+fn format_status(snap: &Value) -> String {
+    use std::fmt::Write as _;
+    let host = snap["host"].as_str().unwrap_or("QuotaBar");
+    let now_ts = snap["time"].as_i64().unwrap_or_else(now);
+    let mut out = String::new();
+    let Some(rows) = snap["data"].as_array() else {
+        let _ = writeln!(&mut out, "QuotaBar · {host}");
+        let _ = writeln!(&mut out, "{}", "─".repeat(56));
+        return out;
+    };
+    let window_label = |w: &Value, multi_pool: bool| -> String {
+        let pool = w["pool"].as_str().unwrap_or("default");
+        let raw_label = w["label"]
+            .as_str()
+            .or_else(|| w["id"].as_str())
+            .unwrap_or("window");
+        if multi_pool || (!matches!(pool, "default" | "*" | "codex") && !pool.is_empty()) {
+            format!("{pool} · {raw_label}")
+        } else {
+            raw_label.to_string()
+        }
+    };
+    let mut label_width = 16usize;
+    for row in rows {
+        if let Some(ws) = row["windows"].as_array() {
+            let multi_pool = ws
+                .iter()
+                .filter_map(|w| w["pool"].as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1;
+            for w in ws {
+                label_width = label_width.max(window_label(w, multi_pool).chars().count());
+            }
+        }
+    }
+    label_width = label_width.min(34);
+    let line_width = (label_width + 40).max(56);
+    let _ = writeln!(&mut out, "QuotaBar · {host}");
+    let _ = writeln!(&mut out, "{}", "─".repeat(line_width));
+    if rows.is_empty() {
+        let _ = writeln!(&mut out, "No accounts configured.");
+        return out;
+    }
+    let mut any_unavailable = false;
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let provider = row["provider"].as_str().unwrap_or("?");
+        let account = row["account"].as_str().unwrap_or("");
+        let status = row["status"].as_str().unwrap_or("unknown");
+        let observed = row["observed"].as_i64().unwrap_or(0);
+        let age = format_age(now_ts, observed);
+        let state = if age.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status} · {age}")
+        };
+        let header = format!("{provider} ({account})");
+        let pad = line_width.saturating_sub(header.chars().count() + state.chars().count());
+        let _ = writeln!(&mut out, "{header}{}{state}", " ".repeat(pad.max(2)));
+
+        let windows = row["windows"].as_array();
+        let has_windows = windows.is_some_and(|w| !w.is_empty());
+        if let Some(ws) = windows {
+            let multi_pool = ws
+                .iter()
+                .filter_map(|w| w["pool"].as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1;
+            for w in ws {
+                let label = window_label(w, multi_pool);
+                let left = w["left"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+                let filled = ((left / 5.0).round() as usize).min(20);
+                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+                let reset_str = w["reset"]
+                    .as_i64()
+                    .map(|r| format!("  resets in {}", format_countdown(r - now_ts)))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    &mut out,
+                    "  {label:<label_width$} [{bar}] {:>3}%{reset_str}",
+                    left.round() as i64
+                );
+            }
+        }
+        if !has_windows {
+            match status {
+                "unavailable" => {
+                    any_unavailable = true;
+                    if provider == "Claude" {
+                        let _ = writeln!(
+                            &mut out,
+                            "  no samples yet (configure Claude Code statusLine hook)"
+                        );
+                    } else {
+                        let _ = writeln!(&mut out, "  no samples yet");
+                    }
+                }
+                "error" => {
+                    let _ = writeln!(&mut out, "  last read failed");
+                }
+                "unsupported" => {
+                    let _ = writeln!(&mut out, "  unsupported provider");
+                }
+                _ => {
+                    let _ = writeln!(&mut out, "  no quota windows reported");
+                }
+            }
+        }
+    }
+    if any_unavailable {
+        let _ = writeln!(
+            &mut out,
+            "\nTip: run `quotabar status --live` to poll CLIs now."
+        );
+    }
+    out
+}
 fn print_help() {
     println!(
         "quotabar {} - Private local AI coding tool quota collector
 
 Usage:
   quotabar                             Start the collector server
+  quotabar status [--live] [--json]    Print current quota status in the terminal
   quotabar setup [--no-service]        Create config and install background service
   quotabar uninstall [--purge]         Stop and remove background service
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
   quotabar demo [mode]                 Run in-memory demo (partial|ready|blocked|stale|offline)
   quotabar record <provider> <hex-id>  Record a completed run event
-  quotabar codex-stop [dir]            Codex Stop hook handler",
+  quotabar codex-stop [dir]            Codex Stop hook handler
+  quotabar claude-status [dir]         Claude Code statusLine hook handler",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -300,10 +503,40 @@ fn main() {
         println!("{{}}");
         return;
     }
+    if args.first().is_some_and(|s| s == "claude-status") {
+        let dir = args
+            .get(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(setup::resolve_data_dir);
+        if let Some(line) = claude_status(&dir) {
+            if !line.is_empty() {
+                println!("{line}");
+            }
+        }
+        return;
+    }
     if let Some(cmd) = args.first() {
-        if !matches!(cmd.as_str(), "demo" | "pair" | "record") {
+        if !matches!(cmd.as_str(), "demo" | "pair" | "record" | "status") {
             eprintln!("Unknown command: {cmd}. Run `quotabar --help` for usage.");
             std::process::exit(2);
+        }
+    }
+    let mut status_json = false;
+    let mut status_live = false;
+    if args.first().is_some_and(|s| s == "status") {
+        for arg in &args[1..] {
+            match arg.as_str() {
+                "--json" => status_json = true,
+                "--live" => status_live = true,
+                "-h" | "--help" => {
+                    println!("Usage: quotabar status [--live] [--json]\n\nPrint current quota status from the local database.\n  --live  Poll configured CLIs before printing\n  --json  Output raw schema v1 snapshot JSON");
+                    return;
+                }
+                other => {
+                    eprintln!("Unknown argument for `quotabar status`: {other} (expected `--live`, `--json`, or `--help`)");
+                    std::process::exit(2);
+                }
+            }
         }
     }
     if args.first().is_some_and(|s| s == "pair")
@@ -426,6 +659,36 @@ fn main() {
         PathBuf::from(":memory:")
     };
     let c = db(&db_path);
+    if args.first().is_some_and(|s| s == "status") {
+        if status_live {
+            let pollable: Vec<(String, String)> = cfg
+                .accounts
+                .iter()
+                .filter(|(p, _)| matches!(p.as_str(), "Codex" | "Antigravity" | "Grok Build"))
+                .map(|(p, a)| (p.clone(), a.clone()))
+                .collect();
+            let results: Vec<(String, String, Option<Vec<Value>>)> = thread::scope(|s| {
+                let handles: Vec<_> = pollable
+                    .iter()
+                    .map(|(p, a)| s.spawn(move || (p.clone(), a.clone(), adapters::read(p))))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let t = now();
+            for (p, a, v) in results {
+                if let Err(err) = save(&c, &p, &a, t, &json!(v)) {
+                    eprintln!("quotabar: failed to save {p} sample: {err}");
+                }
+            }
+        }
+        let snap = query(&c, &cfg, "snapshot", "");
+        if status_json {
+            println!("{}", serde_json::to_string_pretty(&snap).unwrap());
+        } else {
+            print!("{}", format_status(&snap));
+        }
+        return;
+    }
     if args.first().is_some_and(|s| s == "record") {
         let p = &args[1];
         let id = &args[2];
@@ -441,7 +704,7 @@ fn main() {
     let server = Server::http(address).unwrap();
     if mode.is_empty() {
         for (p, a) in cfg.accounts.clone() {
-            if matches!(p.as_str(), "Codex" | "Antigravity") {
+            if matches!(p.as_str(), "Codex" | "Antigravity" | "Grok Build") {
                 let db_path = db_path.clone();
                 thread::spawn(move || {
                     let conn = db(&db_path);
@@ -578,6 +841,68 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn grok_and_claude() {
+        let g = json!({"status":"ok","plan":"Pro","period":"weekly","usedPercent":42.5,"resetsAt":"2026-06-08T00:00:00Z"});
+        let gw = adapters::parse("Grok Build", &g).unwrap();
+        assert_eq!(gw.len(), 1);
+        assert_eq!(gw[0]["pool"], "Pro");
+        assert_eq!(gw[0]["id"], "weekly");
+        assert_eq!(gw[0]["left"], 57.5);
+        let g_acp = json!({"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":14.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2027-01-01T21:39:07.722+00:00"}},"subscription_tier":"SuperGrok"}});
+        let gw_acp = adapters::parse("Grok Build", &g_acp).unwrap();
+        assert_eq!(gw_acp[0]["pool"], "SuperGrok");
+        assert_eq!(gw_acp[0]["left"], 86.0);
+        assert!(
+            adapters::parse("Grok Build", &json!({"status":"error","usedPercent":10})).is_none()
+        );
+
+        let c = json!({"rate_limits":{"five_hour":{"used_percentage":24.5,"resets_at":1786099200},"seven_day":{"used_percentage":30.0,"resets_at":"2026-06-08T00:00:00Z"}}});
+        let cw = adapters::parse("Claude", &c).unwrap();
+        assert_eq!(cw.len(), 2);
+        assert_eq!(cw[0]["id"], "short");
+        assert_eq!(cw[0]["left"], 75.5);
+        assert_eq!(cw[0]["reset"], 1786099200);
+        assert_eq!(cw[1]["id"], "weekly");
+        assert_eq!(cw[1]["left"], 70.0);
+        assert!(adapters::parse("Claude", &json!({})).is_none());
+    }
+    #[test]
+    fn status_formatting() {
+        let snap = json!({
+            "schema": 1,
+            "host": "Studio",
+            "time": 10000,
+            "demo": "",
+            "data": [
+                {
+                    "provider": "Codex",
+                    "account": "work",
+                    "observed": 9880,
+                    "status": "ok",
+                    "windows": [
+                        {"pool": "codex", "id": "primary", "label": "5-hour", "left": 80.0, "reset": 12520},
+                        {"pool": "codex", "id": "secondary", "label": "Weekly", "left": 45.0, "reset": 197200}
+                    ]
+                },
+                {
+                    "provider": "Claude",
+                    "account": "default",
+                    "observed": 0,
+                    "status": "unavailable",
+                    "windows": []
+                }
+            ]
+        });
+        let rendered = format_status(&snap);
+        assert!(rendered.contains("QuotaBar · Studio"));
+        assert!(rendered.contains("Codex (work)"));
+        assert!(rendered.contains("ok · 2m ago"));
+        assert!(rendered.contains("[████████████████░░░░]  80%  resets in 42m"));
+        assert!(rendered.contains("resets in 2d 4h"));
+        assert!(rendered.contains("Claude (default)"));
+        assert!(rendered.contains("quotabar status --live"));
     }
     #[test]
     fn pair_uri_and_qr() {

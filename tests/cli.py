@@ -21,10 +21,27 @@ print('{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":99,"windowDurati
 assert sys.argv[1:]==['usage','--json']
 print('{"command":{"data":{"groups":[{"name":"A","buckets":[{"window":"weekly","id":"a","remaining_fraction":0.5}]}]}}}')
 ''')
+    executable('grok','''
+assert sys.argv[1:]==['agent','stdio']
+assert json.loads(input())['method']=='initialize'
+print('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',flush=True)
+assert json.loads(input())['method']=='_x.ai/billing'
+print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-06-08T00:00:00Z"}},"subscription_tier":"SuperGrok"}}',flush=True)
+''')
     with socket.socket() as s:
         s.bind(('127.0.0.1',0))
         port=s.getsockname()[1]
-    (root/'config.json').write_text(json.dumps(dict(port=port,host='Lab',clients=['x'*48],accounts={'Codex':'work','Antigravity':'home'})))
+    (root/'config.json').write_text(json.dumps(dict(port=port,host='Lab',clients=['x'*48],accounts={'Codex':'work','Antigravity':'home','Grok Build':'work','Claude':'work'})))
+    claude_payload=json.dumps(dict(
+        rate_limits=dict(
+            five_hour=dict(used_percentage=24.5,resets_at=1786099200),
+            seven_day=dict(used_percentage=30.0,resets_at='2026-06-08T00:00:00Z'),
+        ),
+        workspace='discard_this_fixture',
+        transcript_path='discard_this_fixture',
+    ))
+    claude_res=subprocess.run([binary,'claude-status',root],input=claude_payload,text=True,capture_output=True,check=True)
+    assert claude_res.stdout.strip()=='5h 76% · 7d 70%' and claude_res.stderr==''
     p=subprocess.Popen([binary],cwd=root,env={**os.environ,'PATH':directory})
     try:
         for _ in range(80):
@@ -33,7 +50,11 @@ print('{"command":{"data":{"groups":[{"name":"A","buckets":[{"window":"weekly","
                 rows=json.load(urlopen(Request(f'http://127.0.0.1:{port}/api/v1/snapshot',headers={'Authorization':'Bearer '+'x'*48}),timeout=2))['data']
                 if all(r['status']=='ok' for r in rows):break
             except OSError:pass
-        assert [r['windows'][0]['left'] for r in rows]==[50,1]
+        by_provider={r['provider']:r['windows'] for r in rows}
+        assert by_provider['Antigravity'][0]['left']==50
+        assert by_provider['Codex'][0]['left']==1
+        assert by_provider['Grok Build'][0]['left']==60
+        assert [w['left'] for w in by_provider['Claude']]==[75.5,70]
     finally:
         p.terminate()
         p.wait()
@@ -50,6 +71,15 @@ print('{"command":{"data":{"groups":[{"name":"A","buckets":[{"window":"weekly","
     assert 'Pairing QR for Lab (client #0)' in pair.stdout
     assert '█' in pair.stdout
     assert 'x'*48 not in pair.stdout
+    # Exercise quotabar status (human-readable, --json, and --live).
+    st_text=subprocess.run([binary,'status'],cwd=root,text=True,capture_output=True,check=True)
+    assert 'QuotaBar · Lab' in st_text.stdout
+    assert 'Codex (work)' in st_text.stdout and 'Claude (work)' in st_text.stdout
+    assert 'Grok Build (work)' in st_text.stdout and '█' in st_text.stdout
+    st_json=json.loads(subprocess.run([binary,'status','--json'],cwd=root,text=True,capture_output=True,check=True).stdout)
+    assert st_json['host']=='Lab' and len(st_json['data'])==4
+    st_live=subprocess.run([binary,'status','--live','--json'],cwd=root,env={**os.environ,'PATH':directory},text=True,capture_output=True,check=True)
+    assert all(r['status']=='ok' for r in json.loads(st_live.stdout)['data'])
 
 # Exercise setup, default data dir fallback, zero-arg pair, and uninstall in an isolated HOME.
 with tempfile.TemporaryDirectory() as sandbox:
@@ -114,11 +144,11 @@ else:
     cfg_path=data_dir/'config.json'
 
     # 0. Strict CLI arg validation: --help is side-effect-free; unknown flags/subcommands fail.
-    for sub in ['setup','uninstall','pair']:
+    for sub in ['setup','uninstall','pair','status']:
         h=subprocess.run([binary,sub,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
         assert f'Usage: quotabar {sub}' in h.stdout
     assert not data_dir.exists()
-    for bad in [['setup','--bogus'],['uninstall','--purg'],['unknown-cmd']]:
+    for bad in [['setup','--bogus'],['uninstall','--purg'],['status','--bogus'],['unknown-cmd']]:
         res=subprocess.run([binary,*bad],cwd=empty_cwd,env=env,text=True,capture_output=True)
         assert res.returncode!=0, bad
 

@@ -131,6 +131,12 @@ fn detect_accounts() -> BTreeMap<String, String> {
     if cli_on_path("agy") {
         accounts.insert("Antigravity".into(), "default".into());
     }
+    if cli_on_path("claude") {
+        accounts.insert("Claude".into(), "default".into());
+    }
+    if cli_on_path("grok") {
+        accounts.insert("Grok Build".into(), "default".into());
+    }
     if accounts.is_empty() {
         accounts.insert("Codex".into(), "default".into());
         accounts.insert("Antigravity".into(), "default".into());
