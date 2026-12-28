@@ -243,6 +243,7 @@ name = "quotabar"
 version = "0.1.7"
 dependencies = [
  "getrandom",
+ "libc",
  "qrcode",
  "rusqlite",
  "serde",

@@ -807,7 +807,28 @@ fn status_lines(rows: &[Value], now_ts: i64) -> Vec<Line> {
     }
     lines
 }
-fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool) -> String {
+/// Columns in the terminal, or 80 when there is none.
+fn terminal_width() -> usize {
+    #[cfg(unix)]
+    {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        let result = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+        if result == 0 && size.ws_col > 0 {
+            return size.ws_col.into();
+        }
+    }
+    80
+}
+fn format_status(
+    snap: &Value,
+    top_models: &[(String, String, i64)],
+    color: bool,
+    screen: usize,
+) -> String {
+    /// The longest reset time, such as "Resets in 22h 21m".
+    const RESET: usize = 17;
+    const SHORTEST_BAR: usize = 6;
+    const LONGEST_BAR: usize = 24;
     const PERCENT: usize = 6;
     const GAP: usize = 3;
     let now_ts = snap["time"].as_i64().unwrap_or_else(now);
@@ -824,7 +845,11 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool
     }
     columns.sort_by_key(|(minutes, _)| *minutes);
     let chars = |s: &str| s.chars().count();
-    let shown = |m: &str| m.chars().take(32).collect::<String>();
+    let screen = screen.min(80);
+    let shown = |m: &str| {
+        let most = screen.saturating_sub(20).clamp(8, 28);
+        m.chars().take(most).collect::<String>()
+    };
     let name_width = lines
         .iter()
         .filter(|l| !l.quotas.is_empty())
@@ -834,28 +859,74 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool
         .unwrap_or(0)
         .max(12)
         + GAP;
-    // Two columns fit an 80-column terminal. More need shorter bars.
     let count = columns.len().max(1);
-    let bar_width = (78usize.saturating_sub(name_width + count * PERCENT + (count - 1) * GAP)
-        / count)
-        .clamp(8, 24);
+    let fixed = name_width + count * PERCENT + (count - 1) * GAP;
+    let bar_width = (screen.saturating_sub(2 + fixed) / count).min(LONGEST_BAR);
+    // On a narrow screen each quota gets its own line under the tool's name.
+    let narrow =
+        bar_width + GAP < RESET || fixed + (count - 1) * bar_width + bar_width.max(RESET) > screen;
     let column = PERCENT + bar_width;
-    let width = name_width + count * column + (count - 1) * GAP;
+    let width = if narrow {
+        screen
+    } else {
+        fixed + count * bar_width
+    };
     let rule = style(&"─".repeat(width), DIM, color);
     // Pads by visible width, because colour codes take no space on screen.
     let pad = |text: &str, width: usize, code: &str| {
         style(text, code, color) + &" ".repeat(width.saturating_sub(chars(text)))
     };
     let mut table = vec![style(&headline(rows, now_ts), "1", color), String::new()];
-    if !columns.is_empty() {
+    if !narrow && !columns.is_empty() {
         let mut head = " ".repeat(name_width);
         for (_, label) in &columns {
             head += &pad(&format!("{label} left"), column + GAP, DIM);
         }
         table.push(head);
     }
+    let describe = |q: &Quota| {
+        let passed = q.reset.is_some_and(|r| r <= now_ts);
+        let (number, code) = match q.left {
+            _ if passed => ("–".into(), DIM),
+            n if !q.known => (percent(n), DIM),
+            n if n <= 20.0 => (percent(n), "1;31"),
+            n => (percent(n), "1;32"),
+        };
+        let reset = match q.reset {
+            _ if passed => "Has reset".into(),
+            Some(r) => format!("Resets in {}", format_countdown(r - now_ts)),
+            None => String::new(),
+        };
+        (number, code, reset, if passed { 0.0 } else { q.left })
+    };
+    // Bars take the room that is left, or none if that is too little.
+    let fit = |used: usize| match screen.saturating_sub(used).min(LONGEST_BAR) {
+        n if n < SHORTEST_BAR => 0,
+        n => n,
+    };
+    let label_width = columns.iter().map(|(_, l)| chars(l)).max().unwrap_or(0) + 7;
+    let room = fit(label_width + PERCENT + 2 + RESET);
     for line in &lines {
         table.push(rule.clone());
+        if narrow {
+            for (text, code) in [(&line.name, "1"), (&line.detail, DIM)] {
+                if !text.is_empty() {
+                    table.push(style(text, code, color));
+                }
+            }
+            let mut quotas: Vec<_> = line.quotas.iter().collect();
+            quotas.sort_by_key(|q| q.minutes);
+            for q in quotas {
+                let (number, code, reset, left) = describe(q);
+                let mut text = pad(&format!("{} left", q.label), label_width, "");
+                text += &pad(&number, PERCENT, code);
+                if room > 0 {
+                    text += &(bar(left, room, code, color) + "  ");
+                }
+                table.push(text + &style(&reset, DIM, color));
+            }
+            continue;
+        }
         let (first, second) = if line.name.is_empty() {
             (pad(&line.detail, name_width, DIM), " ".repeat(name_width))
         } else {
@@ -871,19 +942,7 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool
                 bottom += &" ".repeat(column + GAP);
                 continue;
             };
-            let passed = q.reset.is_some_and(|r| r <= now_ts);
-            let (number, code) = match q.left {
-                _ if passed => ("–".into(), DIM),
-                n if !q.known => (percent(n), DIM),
-                n if n <= 20.0 => (percent(n), "1;31"),
-                n => (percent(n), "1;32"),
-            };
-            let reset = match q.reset {
-                _ if passed => "Has reset".into(),
-                Some(r) => format!("Resets in {}", format_countdown(r - now_ts)),
-                None => String::new(),
-            };
-            let left = if passed { 0.0 } else { q.left };
+            let (number, code, reset, left) = describe(q);
             top += &pad(&number, PERCENT, code);
             top += &(bar(left, bar_width, code, color) + &" ".repeat(GAP));
             bottom += &(" ".repeat(PERCENT) + &pad(&reset, bar_width + GAP, DIM));
@@ -898,15 +957,25 @@ fn format_status(snap: &Value, top_models: &[(String, String, i64)], color: bool
         table.push(String::new());
         table.push(style("Models used in the last 30 days", "1", color));
         table.push(rule);
+        let runs = |n: i64| format!("{n} {}", if n == 1 { "run" } else { "runs" });
+        let (names, room) = if narrow {
+            let longest = |f: &dyn Fn(&(String, String, i64)) -> usize| {
+                top_models.iter().map(f).max().unwrap_or(0)
+            };
+            let names = (longest(&|(_, m, _)| chars(&shown(m))) + 2).max(label_width);
+            let last = longest(&|(_, _, n)| chars(&runs(*n)));
+            (names, room.min(fit(names + PERCENT + 2 + last)))
+        } else {
+            (name_width, bar_width)
+        };
         for (_, model, n) in top_models {
             let share = *n as f64 * 100.0 / total as f64;
-            table.push(format!(
-                "{}{}{}   {n} {}",
-                pad(&shown(model), name_width, ""),
-                pad(&percent(share), PERCENT, "1"),
-                bar(share, bar_width, "", color),
-                if *n == 1 { "run" } else { "runs" }
-            ));
+            let mut text = pad(&shown(model), names, "") + &pad(&percent(share), PERCENT, "1");
+            if room > 0 {
+                text += &bar(share, room, "", color);
+                text += &" ".repeat(if narrow { 2 } else { GAP });
+            }
+            table.push(text + &runs(*n));
         }
     }
     let mut out = String::new();
@@ -1255,7 +1324,7 @@ fn main() {
             let color = std::io::stdout().is_terminal()
                 && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
                 && std::env::var_os("TERM").is_none_or(|v| v != "dumb");
-            print!("{}", format_status(&snap, &models, color));
+            print!("{}", format_status(&snap, &models, color, terminal_width()));
         }
         return;
     }
@@ -1633,7 +1702,7 @@ mod tests {
             ("Claude".into(), "Opus".into(), 34),
             ("Codex".into(), "gpt-5-codex".into(), 16),
         ];
-        let plain = format_status(&snap, &models, false);
+        let plain = format_status(&snap, &models, false, 80);
         assert!(plain.starts_with("Codex is ready\n"), "{plain}");
         assert!(!plain.contains('\x1b'));
         assert!(plain.lines().all(|l| l.chars().count() <= 80), "{plain}");
@@ -1660,7 +1729,7 @@ mod tests {
         let bars: Vec<_> = columns(lines[i - 1], " ━").iter().map(|c| c + 1).collect();
         assert_eq!(bars, columns(lines[i], "Resets in"));
         // Colour changes nothing but the codes.
-        let mut bare = format_status(&snap, &models, true);
+        let mut bare = format_status(&snap, &models, true, 80);
         for code in ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[1;31m", "\x1b[1;32m"] {
             bare = bare.replace(code, "");
         }
@@ -1669,9 +1738,21 @@ mod tests {
         // Green while there is plenty left, red from 20%.
         let mut low = snap.clone();
         low["data"][0]["windows"][1]["left"] = json!(20.0);
-        let low = format_status(&low, &models, true);
+        let low = format_status(&low, &models, true, 80);
         assert!(low.contains("\x1b[1;32m80%"), "{low}");
         assert!(low.contains("\x1b[1;31m20%"), "{low}");
+        // Phone terminals: nothing wraps, and every column still lines up.
+        let mut phone = snap.clone();
+        phone["data"][0]["windows"][1]["reset"] = json!(10_000 + 22 * 3600 + 21 * 60);
+        for screen in [40, 52, 60, 80] {
+            let text = format_status(&phone, &models, false, screen);
+            let wide = text.lines().find(|l| l.chars().count() > screen);
+            assert_eq!(wide.filter(|l| !l.starts_with("Shows after")), None);
+            assert!(text.contains("Resets in 22h 21m"), "{text}");
+            let starts: Vec<_> = text.lines().flat_map(|l| columns(l, "Resets in")).collect();
+            assert_eq!(starts.len(), 2);
+            assert_eq!(starts[0] == starts[1], screen < 80, "{text}");
+        }
     }
     #[test]
     fn status_headline() {

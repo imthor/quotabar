@@ -38,6 +38,10 @@ time = { version = "=0.3.44", features = ["parsing"] }
 qrcode = { version = "0.14", default-features = false }
 getrandom = "0.4"
 
+# Already used by the crates above. Reads the terminal's width.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # macOS ships SQLite, which halves the binary. Other systems compile it in.
 [target.'cfg(target_os = "macos")'.dependencies]
 rusqlite = "0.32"
