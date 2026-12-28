@@ -22,6 +22,8 @@ The widget shows one line per tool: its tightest limit, from the best pool if it
 
 Each window on a tool's page has a **Notify me when it resets** switch, off by default. **Settings → Notify me when any quota resets** covers every limit on every device, and single limits can still be turned off. It skips limits that are still at 100%. Allow notifications on Android 13+. If exact alarms are off, the page links to that setting. Without it Android schedules inexact alarms, which can arrive late. Android may also delay alerts while idle, suppress them with notification settings, or cancel them after force-stop or exact-access revocation. See [Android scheduling rules](https://developer.android.com/develop/background-work/services/alarms/schedule). On reboot, clock changes and exact-access grants the receiver restores saved schedules. Each occurrence is identified by provider, alias, pool, window and UTC timestamp. An alarm is never intentionally fired early. At delivery, the notification says the quota should have reset, unless a fresh later window with available quota confirms it before delivery. A newer snapshot replaces a moved reset.
 
+`Scanner.java` reads the pairing code on the phone with ZXing (Apache 2.0). It replaces expo-camera, whose ML Kit scanner added over 3 MB to the APK.
+
 `model.js` holds the rules and wording shared with the web dashboard, which embeds the same file. Tool logos in `images` come from @lobehub/icons-static-svg (MIT) and the other icons from Lucide (ISC).
 
 ## APK distribution

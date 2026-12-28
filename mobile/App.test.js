@@ -6,6 +6,7 @@ import {
   BackHandler,
   Linking,
   NativeModules,
+  PermissionsAndroid,
   Text,
 } from "react-native";
 jest.mock("react-native-safe-area-context", () => ({
@@ -16,13 +17,6 @@ jest.mock("expo-secure-store", () => ({
   setItemAsync: jest.fn(async () => {}),
   getItemAsync: jest.fn(async () => "t".repeat(48)),
   deleteItemAsync: jest.fn(async () => {}),
-}));
-jest.mock("expo-camera", () => ({
-  CameraView: "CameraView",
-  useCameraPermissions: () => [
-    { granted: true },
-    jest.fn(async () => ({ granted: true })),
-  ],
 }));
 jest.mock("expo-status-bar", () => ({ StatusBar: "View" }));
 const { sample } = require("./model");
@@ -71,6 +65,7 @@ beforeEach(() => {
   requests = [];
   jest.clearAllMocks();
   view = null;
+  jest.spyOn(PermissionsAndroid, "request").mockResolvedValue("granted");
   jest.spyOn(Linking, "getInitialURL").mockResolvedValue(null);
   global.fetch = jest.fn(async (address) => {
     if (!address.startsWith(url)) return release;
@@ -109,8 +104,8 @@ async function tap(s) {
 }
 const scan = async (data = code) => {
   await tap("Scan code");
-  const camera = view.root.findByType("CameraView");
-  await settle(() => camera.props.onBarcodeScanned({ data }));
+  const camera = view.root.findByType("QuotaScanner");
+  await settle(() => camera.props.onScan({ nativeEvent: { data } }));
 };
 const saved = () => JSON.parse(native.save.mock.calls.at(-1)[0]);
 const alarms = () => JSON.parse(native.sync.mock.calls.at(-1)[0]);
@@ -185,7 +180,7 @@ test("pairing checks the device first and asks only for what is shown", async ()
   expect(has(url)).toBe(true);
   await scan();
   expect(has("already added")).toBe(true);
-  expect(view.root.findAllByType("CameraView")).toHaveLength(0);
+  expect(view.root.findAllByType("QuotaScanner")).toHaveLength(0);
   await tap("Enter an address instead");
   await tap("Add device");
   expect(has("Enter an address like")).toBe(true);

@@ -11,6 +11,6 @@ public class QuotaPackage implements ReactPackage {
   }
 
   public List<ViewManager> createViewManagers(ReactApplicationContext c) {
-    return Collections.emptyList();
+    return Collections.singletonList(new Scanner.Manager());
   }
 }

@@ -1,6 +1,10 @@
 import React, { useRef, useState } from "react";
-import { TextInput, View } from "react-native";
-import { CameraView, useCameraPermissions } from "expo-camera";
+import {
+  PermissionsAndroid,
+  TextInput,
+  View,
+  requireNativeComponent,
+} from "react-native";
 import { parsePairingCode } from "./data";
 import {
   Button,
@@ -13,6 +17,8 @@ import {
   row,
   useTheme,
 } from "./ui";
+
+const Scanner = requireNativeComponent("QuotaScanner");
 
 function Field({ label, name, ...props }) {
   const c = useTheme();
@@ -42,7 +48,6 @@ function Field({ label, name, ...props }) {
 // `onAdd` resolves to an error message, or nothing once the device is added.
 function AddDevice({ onAdd }) {
   const c = useTheme(),
-    [permission, request] = useCameraPermissions(),
     [mode, setMode] = useState(""),
     [url, setUrl] = useState(""),
     [token, setToken] = useState(""),
@@ -64,15 +69,19 @@ function AddDevice({ onAdd }) {
     }
   }
   async function scan() {
-    if (!permission?.granted && !(await request())?.granted)
+    const answer = await PermissionsAndroid.request(
+      PermissionsAndroid.PERMISSIONS.CAMERA,
+    );
+    if (answer !== "granted")
       return setError("Allow camera access in Android settings to scan a code");
     scanned.current = false;
     open("scan");
   }
-  function onScan({ data }) {
+  function onScan({ nativeEvent: { data, error } }) {
     if (scanned.current) return;
     scanned.current = true;
     open("");
+    if (error) return setError("Can't open the camera");
     const device = parsePairingCode(data);
     if (device) add(device);
     else setError("That isn't a QuotaBar code. Run quotabar pair to get one.");
@@ -85,12 +94,9 @@ function AddDevice({ onAdd }) {
   if (mode === "scan")
     return (
       <View style={{ gap: 12 }}>
-        <CameraView
-          style={{ height: 300 }}
-          facing="back"
-          barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-          onBarcodeScanned={onScan}
-        />
+        <View style={{ height: 300, overflow: "hidden" }}>
+          <Scanner style={{ flex: 1 }} onScan={onScan} />
+        </View>
         <Button label="Cancel" onPress={() => open("")} />
       </View>
     );

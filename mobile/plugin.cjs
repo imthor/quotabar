@@ -52,9 +52,20 @@ if (System.getenv("QUOTA_KEYSTORE")) {
  android.buildTypes.release.signingConfig = android.signingConfigs.quotaRelease
 }
 `;
+    if (!c.modResults.contents.includes("com.google.zxing"))
+      c.modResults.contents = c.modResults.contents.replace(
+        /^dependencies \{/m,
+        `dependencies {
+    implementation("com.google.zxing:core:3.5.3")`,
+      );
     if (!c.modResults.contents.includes("DebugProbesKt.bin")) {
       c.modResults.contents += `
+// Compress code too. It takes a little more space once installed.
+android.packagingOptions.dex.useLegacyPackaging = true
+// Only resizes JPEGs, and the app has none.
+android.packagingOptions.jniLibs.excludes += ['**/libnative-imagetranscoder.so']
 android.packagingOptions.resources.excludes += [
+    'org/apache/commons/codec/**',
     'META-INF/LICENSE*',
     'META-INF/NOTICE*',
     'META-INF/AL2.0',
@@ -78,7 +89,7 @@ android.packagingOptions.resources.excludes += [
     setProp("android.enableShrinkResourcesInReleaseBuilds", "true");
     setProp("android.enableBundleCompression", "true");
     setProp("expo.useLegacyPackaging", "true");
-    setProp("expo.webp.enabled", "true");
+    setProp("expo.webp.enabled", "false");
     setProp("expo.webp.animated", "false");
     setProp("expo.gif.enabled", "false");
     setProp("reactNativeArchitectures", "arm64-v8a");
