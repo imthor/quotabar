@@ -6,18 +6,6 @@
 
 **QuotaBar** combines private quota windows from your own computers. A Rust binary (`quotabar`) serves a dashboard and a read-only API on IPv4 loopback. The Android app is an Expo React Native app with local Java modules for alarms, a widget and verified APK updates. The iPad dashboard runs in Safari, with an optional Swift shell for local reminders.
 
-## Try it without accounts
-
-Install stable Rust (tested with 1.90), Cargo and a C compiler. From the repository root run
-
-```sh
-cargo run --locked -- demo partial
-```
-
-Open http://127.0.0.1:8787/ on that machine. Stop with Ctrl-C. Replace `partial` with `ready`, `blocked`, `offline` or `stale`. These in-memory samples never run a provider CLI. The demo token is `demo`. Use a separate browser profile for demo and production. For Android, open **Devices → Explore sample data** before adding any collector. Forget the sample device to start pairing.
-
-The blocked demo has simultaneous short resets in 42 minutes. Antigravity can resume then. Codex must wait for its weekly limit in 2 days 4 hours. The dashboard treats all applicable limits in each pool together and separate pools as alternatives. One percent left counts as ready. A stale or unsupported tool cannot turn the entire dashboard red.
-
 ## Quick setup (one collector per computer)
 
 1. Install via `cargo binstall quotabar`, `cargo install quotabar`, or build with `cargo build --release --locked`.

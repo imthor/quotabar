@@ -48,7 +48,7 @@ fn save(c: &Connection, p: &str, a: &str, t: i64, rows: &Value) -> rusqlite::Res
     tx.execute("DELETE FROM events WHERE t<?", [t - 366 * 86400])?;
     tx.commit()
 }
-fn query(c: &Connection, cfg: &Config, path: &str, demo: &str) -> Value {
+fn query(c: &Connection, cfg: &Config, path: &str) -> Value {
     let mut data = vec![];
     let t = now();
     let (route, args) = path.split_once('?').unwrap_or((path, ""));
@@ -118,53 +118,7 @@ fn query(c: &Connection, cfg: &Config, path: &str, demo: &str) -> Value {
             }
         }
     }
-    json!({"schema":1,"host":cfg.host,"time":t,"demo":demo,"data":data})
-}
-fn seed(c: &Connection, cfg: &Config, mode: &str) {
-    let t = now() - if mode == "stale" { 3600 } else { 0 };
-    for (i, (p, a)) in cfg.accounts.iter().enumerate() {
-        for n in (0..=24).rev() {
-            let blocked = mode == "blocked" || mode == "partial" && i != 2;
-            let mut w = vec![];
-            for (id, label, left, delay) in [
-                (
-                    "short",
-                    "5-hour",
-                    if blocked { 0 } else { [82, 64, 55][i] },
-                    2520,
-                ),
-                (
-                    "weekly",
-                    "Weekly",
-                    if blocked && i != 0 {
-                        0
-                    } else {
-                        [46, 38, 18][i]
-                    },
-                    [212400, 187200, 352800][i],
-                ),
-            ] {
-                if i == 2 && id == "short" {
-                    continue;
-                }
-                w.push(json!({"pool":"default","id":id,"label":label,"left":(left+n).min(100),"reset":t+delay}));
-            }
-            save(c, p, a, t - n * 300, &json!(w)).unwrap();
-        }
-        for j in 0..1400 {
-            let i = i as i64;
-            c.execute(
-                "INSERT OR IGNORE INTO events VALUES(?,?,?,?)",
-                params![
-                    p,
-                    a,
-                    t - ((j * 7919 + i * 1327) % 366) * 86400 - ((j * 257 + i * 917) % 72000),
-                    j
-                ],
-            )
-            .unwrap();
-        }
-    }
+    json!({"schema":1,"host":cfg.host,"time":t,"demo":"","data":data})
 }
 fn authorized(cfg: &Config, token: &str) -> bool {
     cfg.clients.iter().fold(false, |ok, k| {
@@ -458,7 +412,6 @@ Usage:
   quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
-  quotabar demo [mode]                 Run in-memory demo (partial|ready|blocked|stale|offline)
   quotabar record <provider> <hex-id>  Record a completed run event
   quotabar codex-stop [dir]            Codex Stop hook handler
   quotabar claude-status [dir]         Claude Code statusLine hook handler",
@@ -524,10 +477,7 @@ fn main() {
     }
     if !pair_after_setup {
         if let Some(cmd) = args.first() {
-            if !matches!(
-                cmd.as_str(),
-                "demo" | "pair" | "record" | "status" | "token"
-            ) {
+            if !matches!(cmd.as_str(), "pair" | "record" | "status" | "token") {
                 eprintln!("Unknown command: {cmd}. Run `quotabar --help` for usage.");
                 std::process::exit(2);
             }
@@ -567,23 +517,14 @@ fn main() {
         println!("Usage: quotabar pair [url] [client-index]\n\nShow a pairing QR code. When url is omitted, detects Tailscale MagicDNS and runs `tailscale serve --bg`.");
         return;
     }
-    let mode = if args.first().is_some_and(|x| x == "demo") {
-        args.get(1).map_or("partial", String::as_str)
-    } else {
-        ""
-    };
-    let data_dir = if mode.is_empty() {
-        setup::resolve_data_dir()
-    } else {
-        PathBuf::from(".")
-    };
-    let cfg: Config = if mode.is_empty() {
+    let data_dir = setup::resolve_data_dir();
+    let cfg: Config = {
         let config_path = data_dir.join("config.json");
         let raw = match std::fs::read_to_string(&config_path) {
             Ok(raw) => raw,
             Err(_) => {
                 eprintln!(
-                    "No config.json found in current directory or {}. Run `quotabar setup` or `quotabar demo`.",
+                    "No config.json found in current directory or {}. Run `quotabar setup` first.",
                     data_dir.display()
                 );
                 std::process::exit(1);
@@ -597,21 +538,6 @@ fn main() {
                     .all(|s| s.len() >= 32 && !s.starts_with("REPLACE"))
         );
         c
-    } else {
-        assert!(matches!(
-            mode,
-            "partial" | "ready" | "blocked" | "stale" | "offline"
-        ));
-        Config {
-            host: "Studio".into(),
-            port: 8787,
-            clients: vec!["demo".into()],
-            origins: vec![],
-            accounts: ["Codex", "Antigravity", "Grok Build"]
-                .into_iter()
-                .map(|s| (s.into(), "Sample".into()))
-                .collect(),
-        }
     };
     if args.first().is_some_and(|s| s == "token") {
         if args.len() > 2 {
@@ -701,11 +627,7 @@ fn main() {
         println!("Scan in QuotaBar -> Devices -> Scan QR code. Keep this terminal private.");
         return;
     }
-    let db_path = if mode.is_empty() {
-        data_dir.join("quota.db")
-    } else {
-        PathBuf::from(":memory:")
-    };
+    let db_path = data_dir.join("quota.db");
     let c = db(&db_path);
     if args.first().is_some_and(|s| s == "status") {
         if status_live {
@@ -729,7 +651,7 @@ fn main() {
                 }
             }
         }
-        let snap = query(&c, &cfg, "snapshot", "");
+        let snap = query(&c, &cfg, "snapshot");
         if status_json {
             println!("{}", serde_json::to_string_pretty(&snap).unwrap());
         } else {
@@ -749,31 +671,36 @@ fn main() {
         return;
     }
     let address = ("127.0.0.1", cfg.port);
-    let server = Server::http(address).unwrap();
-    if mode.is_empty() {
-        for (p, a) in cfg.accounts.clone() {
-            if matches!(p.as_str(), "Codex" | "Antigravity" | "Grok Build") {
-                let db_path = db_path.clone();
-                thread::spawn(move || {
-                    let conn = db(&db_path);
-                    let mut delay = 300;
-                    loop {
-                        let v = adapters::read(&p);
-                        delay = if v.is_some() {
-                            300
-                        } else {
-                            (delay * 2).min(3600)
-                        };
-                        if let Err(err) = save(&conn, &p, &a, now(), &json!(v)) {
-                            eprintln!("quotabar: failed to save {p} sample: {err}");
-                        }
-                        thread::sleep(Duration::from_secs(delay));
-                    }
-                });
-            }
+    let server = match Server::http(address) {
+        Ok(server) => server,
+        Err(err) => {
+            eprintln!(
+                "quotabar: failed to bind 127.0.0.1:{}: {err} (is another instance already running?)",
+                cfg.port
+            );
+            std::process::exit(1);
         }
-    } else {
-        seed(&c, &cfg, mode)
+    };
+    for (p, a) in cfg.accounts.clone() {
+        if matches!(p.as_str(), "Codex" | "Antigravity" | "Grok Build") {
+            let db_path = db_path.clone();
+            thread::spawn(move || {
+                let conn = db(&db_path);
+                let mut delay = 300;
+                loop {
+                    let v = adapters::read(&p);
+                    delay = if v.is_some() {
+                        300
+                    } else {
+                        (delay * 2).min(3600)
+                    };
+                    if let Err(err) = save(&conn, &p, &a, now(), &json!(v)) {
+                        eprintln!("quotabar: failed to save {p} sample: {err}");
+                    }
+                    thread::sleep(Duration::from_secs(delay));
+                }
+            });
+        }
     }
     println!("http://127.0.0.1:{}", cfg.port);
     for req in server.incoming_requests() {
@@ -804,16 +731,12 @@ fn main() {
                 (
                     200,
                     "application/json",
-                    query(&c, &cfg, &req.url()[8..], mode).to_string(),
+                    query(&c, &cfg, &req.url()[8..]).to_string(),
                 )
             }
         } else {
             match path {
-                "/" => (
-                    200,
-                    "text/html",
-                    include_str!("../web/index.html").replace("DEMO_MODE", mode),
-                ),
+                "/" => (200, "text/html", include_str!("../web/index.html").into()),
                 "/icon.svg" => (200, "image/svg+xml", include_str!("../web/icon.svg").into()),
                 "/model.js" => (
                     200,
@@ -873,17 +796,11 @@ mod tests {
         .unwrap();
         let c = db(":memory:");
         save(&c, "Codex", "a", now() - 700, &json!([{"id":"a"}])).unwrap();
-        assert_eq!(
-            query(&c, &cfg, "snapshot", "")["data"][0]["status"],
-            "stale"
-        );
+        assert_eq!(query(&c, &cfg, "snapshot")["data"][0]["status"], "stale");
         save(&c, "Codex", "a", now(), &Value::Null).unwrap();
+        assert_eq!(query(&c, &cfg, "snapshot")["data"][0]["status"], "error");
         assert_eq!(
-            query(&c, &cfg, "snapshot", "")["data"][0]["status"],
-            "error"
-        );
-        assert_eq!(
-            query(&c, &cfg, "history?days=9", "")["data"]
+            query(&c, &cfg, "history?days=9")["data"]
                 .as_array()
                 .unwrap()
                 .len(),

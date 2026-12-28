@@ -1,11 +1,15 @@
 from playwright.sync_api import sync_playwright
-import os
+import json, os
+url = os.environ.get('QUOTABAR_TEST_URL', 'http://127.0.0.1:18787')
+token = os.environ.get('QUOTABAR_TEST_TOKEN', 'a' * 48)
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get('BROWSER'))
-    page = browser.new_page(viewport={'width':390,'height':844})
+    ctx = browser.new_context(viewport={'width':390,'height':844})
+    ctx.add_init_script(f"localStorage.setItem('hosts', {json.dumps(json.dumps([{'url':'','token':token}]))});")
+    page = ctx.new_page()
     errors=[]
     page.on('pageerror',lambda e:errors.append(str(e)))
-    page.goto('http://127.0.0.1:8787')
+    page.goto(url)
     page.wait_for_selector('.hero.blocked',timeout=5000)
     assert "Antigravity" in page.locator('.hero').inner_text()
     assert page.locator('article').count()==3
@@ -25,7 +29,7 @@ with sync_playwright() as pw:
     context=browser.new_context()
     context.add_init_script("window.Quota={sync: x=>window.pending=JSON.parse(x),widget:()=>{}}")
     native=context.new_page()
-    native.goto('http://127.0.0.1:8787')
+    native.goto(url)
     native.locator('#sample').click()
     native.wait_for_selector('.hero.waiting')
     native.locator('nav button').nth(1).click()

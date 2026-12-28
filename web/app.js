@@ -7,15 +7,11 @@
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
         .replaceAll('"', "&quot;");
-  const demo = document.body.dataset.demo,
-    native = window.Quota || window.webkit?.messageHandlers?.quota;
+  const native = window.Quota || window.webkit?.messageHandlers?.quota;
   const load = (k, d) =>
       JSON.parse(localStorage.getItem(k) || JSON.stringify(d)),
     save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
-  let hosts = load(
-      "hosts",
-      !native && demo ? [{ url: "", token: "demo" }] : [],
-    ),
+  let hosts = load("hosts", []),
     cache = load("cache", {}),
     alerts = load("alerts", {}),
     online = new Set(),
