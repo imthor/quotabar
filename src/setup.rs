@@ -41,10 +41,15 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 
 pub fn resolve_data_dir() -> PathBuf {
     let cwd = PathBuf::from(".");
-    if cwd.join("config.json").is_file() {
+    if is_quotabar_config(&cwd.join("config.json")) {
         return cwd;
     }
     default_data_dir().unwrap_or(cwd)
+}
+
+/// Many projects have their own config.json, so only a file that parses as ours counts.
+fn is_quotabar_config(path: &Path) -> bool {
+    fs::read(path).is_ok_and(|raw| serde_json::from_slice::<crate::Config>(&raw).is_ok())
 }
 
 fn random_token() -> Result<String, String> {
@@ -414,10 +419,19 @@ pub fn remove_claude_status_line(settings_path: &Path) -> bool {
     false
 }
 
-pub fn configure_codex_stop_hook(
+const CODEX_HOOK: &[&str] = &["hook codex", "codex-stop"];
+const GROK_HOOK: &[&str] = &["hook grok"];
+
+fn is_quotabar_hook(item: &Value, markers: &[&str]) -> bool {
+    item["command"]
+        .as_str()
+        .is_some_and(|cmd| cmd.contains("quotabar") && markers.iter().any(|m| cmd.contains(m)))
+}
+
+pub fn configure_stop_hook(
     hooks_path: &Path,
-    exe: &Path,
-    data_dir: &Path,
+    command: &str,
+    markers: &[&str],
 ) -> Result<String, String> {
     let mut root: Value = if hooks_path.is_file() {
         let raw = fs::read_to_string(hooks_path)
@@ -440,37 +454,15 @@ pub fn configure_codex_stop_hook(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or_else(|| format!("`hooks.Stop` in {} must be an array", hooks_path.display()))?;
-
-    let already = stop.iter().any(|entry| {
-        entry
-            .get("hooks")
-            .and_then(|h| h.as_array())
-            .is_some_and(|arr| {
-                arr.iter().any(|item| {
-                    item.get("command")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(|cmd| {
-                            cmd.contains("quotabar")
-                                && (cmd.contains("hook codex") || cmd.contains("codex-stop"))
-                        })
-                })
-            })
-    });
+    let already = stop
+        .iter()
+        .filter_map(|entry| entry.get("hooks")?.as_array())
+        .flatten()
+        .any(|item| is_quotabar_hook(item, markers));
     if already {
         return Ok("already configured".into());
     }
-
-    let cmd = format!(
-        "\"{}\" hook codex \"{}\"",
-        exe.display(),
-        data_dir.display()
-    );
-    stop.push(json!({
-        "hooks": [{
-            "type": "command",
-            "command": cmd
-        }]
-    }));
+    stop.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
     if let Some(parent) = hooks_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
@@ -482,65 +474,50 @@ pub fn configure_codex_stop_hook(
     Ok(format!("configured in {}", hooks_path.display()))
 }
 
-pub fn configure_grok_hook(
-    hooks_path: &Path,
-    exe: &Path,
-    data_dir: &Path,
-) -> Result<String, String> {
-    let mut root: Value = if hooks_path.is_file() {
-        let raw = fs::read_to_string(hooks_path)
-            .map_err(|e| format!("Failed to read {}: {e}", hooks_path.display()))?;
-        serde_json::from_str(&raw)
-            .map_err(|e| format!("{} is not valid JSON: {e}", hooks_path.display()))?
-    } else {
-        json!({})
+/// Remove only QuotaBar's own Stop hooks, dropping containers this leaves empty.
+pub fn remove_stop_hook(hooks_path: &Path, markers: &[&str]) -> bool {
+    let Some(mut root) = fs::read_to_string(hooks_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
     };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{} must contain a JSON object", hooks_path.display()))?;
-    let hooks = obj
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| format!("`hooks` in {} must be a JSON object", hooks_path.display()))?;
-    let stop = hooks
-        .entry("Stop")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| format!("`hooks.Stop` in {} must be an array", hooks_path.display()))?;
-
-    let already = stop.iter().any(|entry| {
-        entry
-            .get("hooks")
-            .and_then(|h| h.as_array())
-            .is_some_and(|arr| {
-                arr.iter().any(|item| {
-                    item.get("command")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(|cmd| cmd.contains("quotabar") && cmd.contains("hook grok"))
-                })
-            })
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(stop) = hooks.get_mut("Stop").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut removed = false;
+    stop.retain_mut(|entry| {
+        let Some(items) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = items.len();
+        items.retain(|item| !is_quotabar_hook(item, markers));
+        let changed = items.len() != before;
+        removed |= changed;
+        !(changed && items.is_empty())
     });
-    if already {
-        return Ok("already configured".into());
+    if !removed {
+        return false;
     }
-
-    let cmd = format!("\"{}\" hook grok \"{}\"", exe.display(), data_dir.display());
-    stop.push(json!({
-        "hooks": [{
-            "type": "command",
-            "command": cmd
-        }]
-    }));
-    if let Some(parent) = hooks_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    if stop.is_empty() {
+        hooks.remove("Stop");
     }
-    let pretty = serde_json::to_string_pretty(&root)
-        .map_err(|e| format!("Failed to serialize {}: {e}", hooks_path.display()))?;
-    fs::write(hooks_path, pretty + "\n")
-        .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))?;
-    Ok(format!("configured in {}", hooks_path.display()))
+    if hooks.is_empty() {
+        if let Some(obj) = root.as_object_mut() {
+            obj.remove("hooks");
+        }
+    }
+    // Setup names Grok's file after QuotaBar, so nothing else needs it once empty.
+    if root.as_object().is_some_and(|o| o.is_empty())
+        && hooks_path.file_name().is_some_and(|n| n == "quotabar.json")
+    {
+        return fs::remove_file(hooks_path).is_ok();
+    }
+    serde_json::to_string_pretty(&root)
+        .is_ok_and(|pretty| fs::write(hooks_path, pretty + "\n").is_ok())
 }
 
 #[cfg(target_os = "macos")]
@@ -950,12 +927,17 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
             let hooks_path = home.join(".codex").join("hooks.json");
             if prompt_yes_no(
                 &format!(
-                    "Configure Codex Stop hook for Cooking activity in {}?",
+                    "Configure Codex Stop hook to record runs in {}?",
                     hooks_path.display()
                 ),
                 false,
             ) {
-                match configure_codex_stop_hook(&hooks_path, &exe, &data_dir) {
+                let cmd = format!(
+                    "\"{}\" hook codex \"{}\"",
+                    exe.display(),
+                    data_dir.display()
+                );
+                match configure_stop_hook(&hooks_path, &cmd, CODEX_HOOK) {
                     Ok(msg) => println!("Codex Stop hook: {msg}"),
                     Err(err) => eprintln!("Warning: could not configure Codex Stop hook: {err}"),
                 }
@@ -966,12 +948,13 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
             let hooks_path = home.join(".grok").join("hooks").join("quotabar.json");
             if prompt_yes_no(
                 &format!(
-                    "Configure Grok Build Stop hook for Cooking & model tracking in {}?",
+                    "Configure Grok Build Stop hook to record runs in {}?",
                     hooks_path.display()
                 ),
                 false,
             ) {
-                match configure_grok_hook(&hooks_path, &exe, &data_dir) {
+                let cmd = format!("\"{}\" hook grok \"{}\"", exe.display(), data_dir.display());
+                match configure_stop_hook(&hooks_path, &cmd, GROK_HOOK) {
                     Ok(msg) => println!("Grok Build hook: {msg}"),
                     Err(err) => eprintln!("Warning: could not configure Grok Build hook: {err}"),
                 }
@@ -1000,9 +983,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
     println!("Dashboard: http://127.0.0.1:{port}/");
     if let Some(tok) = first_token {
         println!("Local token (client #0): {tok}");
-        println!(
-            "  In the browser: open Devices -> leave URL blank -> paste this token (or run `quotabar token`)."
-        );
+        println!("  Open the dashboard and paste this token (or run `quotabar token`).");
     }
     println!("Check status anytime: `quotabar status` (or `quotabar status --live`).");
     if !pair_now {
@@ -1019,7 +1000,7 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--purge" => purge = true,
             "-h" | "--help" => {
-                println!("Usage: quotabar uninstall [--purge]\n\nStop and remove the user background service, Claude Code statusLine hook, and QuotaBar Tailscale Serve route.\nPass --purge to also delete the data directory.");
+                println!("Usage: quotabar uninstall [--purge]\n\nStop and remove the user background service, provider hooks, and QuotaBar Tailscale Serve route.\nPass --purge to also delete the data directory.");
                 return Ok(());
             }
             other => {
@@ -1047,6 +1028,22 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
                 "Removed Claude Code statusLine hook from {}",
                 settings_path.display()
             );
+        }
+        for (name, path, markers) in [
+            (
+                "Codex Stop",
+                home.join(".codex").join("hooks.json"),
+                CODEX_HOOK,
+            ),
+            (
+                "Grok Build Stop",
+                home.join(".grok").join("hooks").join("quotabar.json"),
+                GROK_HOOK,
+            ),
+        ] {
+            if remove_stop_hook(&path, markers) {
+                println!("Removed {name} hook from {}", path.display());
+            }
         }
     }
 
@@ -1404,15 +1401,43 @@ mod tests {
 
         // Codex Stop hook merges cleanly and is idempotent.
         let hooks = dir.join("hooks.json");
-        let h1 =
-            configure_codex_stop_hook(&hooks, Path::new("/usr/local/bin/quotabar"), &dir).unwrap();
-        assert!(h1.contains("configured"));
+        let cmd = "\"/usr/local/bin/quotabar\" hook codex \"/d\"";
+        fs::write(
+            &hooks,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(configure_stop_hook(&hooks, cmd, CODEX_HOOK)
+            .unwrap()
+            .contains("configured in"));
         assert_eq!(
-            configure_codex_stop_hook(&hooks, Path::new("/usr/local/bin/quotabar"), &dir).unwrap(),
+            configure_stop_hook(&hooks, cmd, CODEX_HOOK).unwrap(),
             "already configured"
         );
-        let hv: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
-        assert_eq!(hv["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        let load =
+            || -> Value { serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap() };
+        assert_eq!(load()["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        // Removal keeps the user's own hook and reports when nothing is left to remove.
+        assert!(remove_stop_hook(&hooks, CODEX_HOOK));
+        assert!(!remove_stop_hook(&hooks, CODEX_HOOK));
+        assert_eq!(load()["hooks"]["Stop"][0]["hooks"][0]["command"], "mine");
+        assert_eq!(load()["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        // Grok's dedicated file goes away with its only hook.
+        let grok = dir.join("quotabar.json");
+        configure_stop_hook(&grok, "quotabar hook grok", GROK_HOOK).unwrap();
+        assert!(remove_stop_hook(&grok, GROK_HOOK));
+        assert!(!grok.exists());
+
+        // An unrelated config.json is not mistaken for ours.
+        let other = dir.join("config.json");
+        fs::write(&other, r#"{"name":"app","port":3000}"#).unwrap();
+        assert!(!is_quotabar_config(&other));
+        fs::write(
+            &other,
+            r#"{"host":"h","port":1,"clients":[],"accounts":{}}"#,
+        )
+        .unwrap();
+        assert!(is_quotabar_config(&other));
 
         let _ = fs::remove_dir_all(&dir);
     }

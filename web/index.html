@@ -1,26 +1,26 @@
 <!doctype html>
 <html lang="en">
-  <meta charset="utf-8" /><meta
-    name="viewport"
-    content="width=device-width,initial-scale=1"
-  /><title>QuotaBar</title
-  ><link rel="icon" type="image/svg+xml" href="icon.svg" /><link
-    rel="manifest"
-    href="manifest.json"
-  /><link rel="stylesheet" href="style.css" />
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>QuotaBar</title>
+    <link rel="icon" type="image/svg+xml" href="icon.svg" />
+    <link rel="manifest" href="manifest.json" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
   <body>
-    <nav></nav>
-    <main>
-      <header>
-        <button id="refresh" aria-label="Refresh">↻</button>
-        <div class="brand">
-          <img class="logo" src="icon.svg" alt="" width="34" height="34" />
-          <h1>QuotaBar</h1>
-        </div>
-        <small id="status"></small>
-      </header>
-      <div id="view"></div>
-    </main>
+    <header>
+      <a class="brand" href="#quotas" aria-label="QuotaBar">
+        <img src="icon.svg" alt="" width="28" height="28" /><b>QuotaBar</b>
+      </a>
+      <nav></nav>
+      <button id="refresh" aria-label="Refresh" title="Refresh">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v7h-7" />
+        </svg>
+      </button>
+    </header>
+    <main id="view"></main>
     <script src="model.js"></script>
     <script src="app.js"></script>
   </body>

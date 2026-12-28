@@ -51,10 +51,10 @@ for i, p in enumerate(['Antigravity', 'Codex', 'Grok Build']):
 c.commit()
 for name in ('codex', 'agy', 'grok'):
     f = root / name
-    f.write_text('#!/bin/sh\nsleep 60\n')
+    f.write_text('#!/bin/sh\nexec /bin/sleep 60\n')
     f.chmod(0o700)
 PY
-(cd "$fixture" && PATH="$fixture" "$OLDPWD/target/debug/quotabar") &
+(cd "$fixture" && PATH="$fixture" exec "$OLDPWD/target/debug/quotabar") &
 server=$!
 trap 'kill "$server" 2>/dev/null || true; rm -rf "$fixture"' EXIT
 for i in {1..60};do

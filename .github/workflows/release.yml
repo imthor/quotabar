@@ -84,6 +84,12 @@ jobs:
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
 
+      - name: Check that SQLite comes from macOS
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            otool -L target/$target/release/quotabar | grep -q /usr/lib/libsqlite3.dylib
+          done
+
       - name: Package binaries
         run: |
           mkdir -p dist

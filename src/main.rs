@@ -1,16 +1,27 @@
 mod adapters;
 mod setup;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tiny_http::{Header, Method, Response, Server};
+use tiny_http::{Header, Method, Request, Response, Server};
+/// Collector polling interval; history keeps at most one sample per interval.
+const INTERVAL: i64 = 300;
+/// Run totals are grouped into 15-minute slots so every UTC offset maps to whole local hours.
+const RUN_SLOT: i64 = 900;
+/// Requests served at once. A client that stops reading only holds its own slot.
+const MAX_REQUESTS: usize = 32;
 #[derive(Deserialize)]
 struct Config {
     host: String,
@@ -27,20 +38,35 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 fn db(path: impl AsRef<Path>) -> Connection {
-    let c = Connection::open(path).unwrap();
-    c.busy_timeout(Duration::from_secs(5)).unwrap();
-    c.execute_batch(
-        "PRAGMA journal_mode=WAL;
- CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
+    open_db(path, true, Duration::from_secs(5)).unwrap()
+}
+fn open_db(path: impl AsRef<Path>, create: bool, busy: Duration) -> rusqlite::Result<Connection> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let mut c = Connection::open_with_flags(path, flags)?;
+    c.busy_timeout(busy)?;
+    c.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512;")?;
+    let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version(&c)? < 1 {
+        c.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
  CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,model TEXT NOT NULL DEFAULT '',PRIMARY KEY(p,a,id));
  CREATE INDEX IF NOT EXISTS chronological ON events(t);",
-    )
-    .unwrap();
-    let _ = c.execute(
-        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
-        [],
-    );
-    c
+        )?;
+        let has_model = tx
+            .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='model'")?
+            .exists([])?;
+        if !has_model {
+            tx.execute_batch("ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''")?;
+        }
+        tx.execute_batch("PRAGMA user_version=1;")?;
+        tx.commit()?;
+    }
+    Ok(c)
 }
 fn sanitize_model(raw: &str) -> String {
     raw.trim()
@@ -68,101 +94,304 @@ fn normalize_hex_id(raw: &str) -> Option<String> {
     (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 fn save(c: &Connection, p: &str, a: &str, t: i64, rows: &Value) -> rusqlite::Result<()> {
-    let tx = c.unchecked_transaction()?;
-    tx.execute(
+    c.execute(
         "INSERT OR REPLACE INTO samples VALUES(?,?,?,?)",
         params![p, a, t, rows.to_string()],
     )?;
-    tx.execute("DELETE FROM samples WHERE t<?", [t - 30 * 86400])?;
-    tx.execute("DELETE FROM events WHERE t<?", [t - 366 * 86400])?;
-    tx.commit()
+    Ok(())
 }
-fn query(c: &Connection, cfg: &Config, path: &str) -> Value {
-    let mut data = vec![];
+/// Save from a source that fires far more often than the collector polls (the Claude Code status
+/// line): skip unchanged readings under a minute old and keep one sample per interval.
+fn save_frequent(c: &Connection, p: &str, a: &str, t: i64, rows: &Value) -> rusqlite::Result<()> {
+    let last: Option<(i64, String)> = c
+        .query_row(
+            "SELECT t,data FROM samples WHERE p=? AND a=? ORDER BY t DESC LIMIT 1",
+            [p, a],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((at, data)) = last.filter(|(at, _)| *at <= t) {
+        let rows = rows.to_string();
+        if t - at < 60 && data == rows {
+            return Ok(());
+        }
+        if at / INTERVAL == t / INTERVAL {
+            c.execute(
+                "UPDATE OR REPLACE samples SET t=?,data=? WHERE p=? AND a=? AND t=?",
+                params![t, rows, p, a, at],
+            )?;
+            return Ok(());
+        }
+    }
+    save(c, p, a, t, rows)
+}
+fn prune(c: &Connection, t: i64) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM samples WHERE t<?", [t - 30 * 86400])?;
+    c.execute("DELETE FROM events WHERE t<?", [t - 366 * 86400])?;
+    Ok(())
+}
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        if let Some(v) = hex {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(if b[i] == b'+' { b' ' } else { b[i] });
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn quoted(s: &str) -> String {
+    Value::from(s).to_string()
+}
+/// Answer an API route as JSON text. Rows are written straight into the output, so a large reply
+/// never exists as a tree in memory.
+fn query(c: &Connection, cfg: &Config, path: &str) -> String {
     let t = now();
     let (route, args) = path.split_once('?').unwrap_or((path, ""));
     let arg = |name: &str| {
         args.split('&')
             .filter_map(|x| x.split_once('='))
             .find(|x| x.0 == name)
-            .map(|x| x.1)
+            .map(|x| percent_decode(x.1))
     };
     let days = arg("days")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(7)
         .clamp(1, 30);
+    let (provider, account) = (arg("provider"), arg("account"));
+    let (pool, bucket) = (arg("pool"), arg("bucket"));
+    let mut out = format!(
+        "{{\"schema\":1,\"host\":{},\"time\":{t},\"demo\":\"\",\"data\":[",
+        quoted(&cfg.host)
+    );
+    let start = out.len();
     for (p, a) in &cfg.accounts {
-        if route == "activity" {
-            let mut q = c
-                .prepare("SELECT t,id,model FROM events WHERE p=? AND a=? AND t>=? ORDER BY t DESC LIMIT 50000")
-                .unwrap();
-            for x in q
-                .query_map(params![p, a, t - 366 * 86400], |r| {
-                    Ok(json!({
-                        "provider": p,
-                        "account": a,
-                        "time": r.get::<_, i64>(0)?,
-                        "id": r.get::<_, String>(1)?,
-                        "model": r.get::<_, String>(2)?,
-                    }))
-                })
-                .unwrap()
-            {
-                data.push(x.unwrap())
+        if matches!(route, "history" | "series")
+            && (provider.as_ref().is_some_and(|v| v != p)
+                || account.as_ref().is_some_and(|v| v != a))
+        {
+            continue;
+        }
+        let head = format!("{{\"provider\":{},\"account\":{}", quoted(p), quoted(a));
+        let res = match route {
+            "activity" => write_activity(c, &mut out, &head, p, a, t),
+            "runs" => write_runs(c, &mut out, &head, p, a, t),
+            "history" => write_history(
+                c,
+                &mut out,
+                &head,
+                p,
+                a,
+                t - days * 86400,
+                bucket.as_deref(),
+            ),
+            "series" => write_series(
+                c,
+                &mut out,
+                (p, a),
+                pool.as_deref().unwrap_or("default"),
+                bucket.as_deref().unwrap_or(""),
+                t - days * 86400,
+                days * INTERVAL,
+            ),
+            "snapshot" => write_snapshot(c, &mut out, &head, p, a, t),
+            _ => Ok(()),
+        };
+        res.unwrap();
+    }
+    if out.len() > start {
+        out.pop(); // trailing comma
+    }
+    out.push_str("]}");
+    out
+}
+fn write_activity(
+    c: &Connection,
+    out: &mut String,
+    head: &str,
+    p: &str,
+    a: &str,
+    t: i64,
+) -> rusqlite::Result<()> {
+    let mut q = c.prepare(
+        "SELECT t,id,model FROM events WHERE p=? AND a=? AND t>=? ORDER BY t DESC LIMIT 50000",
+    )?;
+    let mut rows = q.query(params![p, a, t - 366 * 86400])?;
+    while let Some(r) = rows.next()? {
+        let _ = write!(
+            out,
+            "{head},\"time\":{},\"id\":{},\"model\":{}}},",
+            r.get::<_, i64>(0)?,
+            quoted(r.get_ref(1)?.as_str()?),
+            quoted(r.get_ref(2)?.as_str()?)
+        );
+    }
+    Ok(())
+}
+/// Run totals per model as a flat [slot, count, slot, count, ...] list.
+fn write_runs(
+    c: &Connection,
+    out: &mut String,
+    head: &str,
+    p: &str,
+    a: &str,
+    t: i64,
+) -> rusqlite::Result<()> {
+    let mut q = c.prepare(
+        "SELECT model,t/?,COUNT(*) FROM events WHERE p=? AND a=? AND t>=? GROUP BY 1,2 ORDER BY 1,2",
+    )?;
+    let mut rows = q.query(params![RUN_SLOT, p, a, t - 366 * 86400])?;
+    let mut current: Option<String> = None;
+    while let Some(r) = rows.next()? {
+        let model = r.get_ref(0)?.as_str()?;
+        if current.as_deref() == Some(model) {
+            out.push(',');
+        } else {
+            if current.is_some() {
+                out.push_str("]},");
             }
-        } else if route == "snapshot" || route == "history" {
-            let history = route == "history";
-            if history
-                && (arg("provider").is_some_and(|v| v != p)
-                    || arg("account").is_some_and(|v| v != a))
-            {
-                continue;
+            let _ = write!(out, "{head},\"model\":{},\"runs\":[", quoted(model));
+            current = Some(model.to_string());
+        }
+        let _ = write!(out, "{},{}", r.get::<_, i64>(1)?, r.get::<_, i64>(2)?);
+    }
+    if current.is_some() {
+        out.push_str("]},");
+    }
+    Ok(())
+}
+fn write_history(
+    c: &Connection,
+    out: &mut String,
+    head: &str,
+    p: &str,
+    a: &str,
+    from: i64,
+    bucket: Option<&str>,
+) -> rusqlite::Result<()> {
+    // Databases written before v0.1.6 can hold a Claude sample every few seconds, so reduce to
+    // the newest per interval (SQLite returns the row that supplied MAX).
+    let mut q = c.prepare(
+        "SELECT MAX(t),data FROM samples WHERE p=? AND a=? AND t>=? AND data!='null' GROUP BY t/? ORDER BY 1 DESC",
+    )?;
+    let mut rows = q.query(params![p, a, from, INTERVAL])?;
+    while let Some(r) = rows.next()? {
+        let data = r.get_ref(1)?.as_str()?;
+        let filtered = bucket.map(|id| {
+            let mut windows: Value = serde_json::from_str(data).unwrap_or_else(|_| json!([]));
+            if let Some(list) = windows.as_array_mut() {
+                list.retain(|w| w["id"] == id);
             }
-            let mut q = c
-                .prepare(
-                    "SELECT t,data FROM samples WHERE p=? AND a=? AND t>=? ORDER BY t DESC LIMIT ?",
-                )
-                .unwrap();
-            let mut found = false;
-            let mut failed = false;
-            for x in q
-                .query_map(
-                    params![
-                        p,
-                        a,
-                        if history { t - days * 86400 } else { 0 },
-                        if history { 9000 } else { 1 }
-                    ],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-                )
-                .unwrap()
-            {
-                let (at, s) = x.unwrap();
-                let mut windows: Value = serde_json::from_str(&s).unwrap();
-                if windows.is_null() {
-                    failed = true;
-                    continue;
-                }
-                if history {
-                    if let Some(id) = arg("bucket") {
-                        windows.as_array_mut().unwrap().retain(|w| w["id"] == id);
-                    }
-                }
-                data.push(json!({"provider":p,"account":a,"observed":at,"windows":windows,"status":if !history&&t-at>660{"stale"}else{"ok"}}));
-                found = true;
-            }
-            if !history && !found {
-                let supported = matches!(
-                    p.as_str(),
-                    "Antigravity" | "Codex" | "Claude" | "Grok Build"
-                );
-                let last:Option<(i64,String)>=c.query_row("SELECT t,data FROM samples WHERE p=? AND a=? AND data!='null' ORDER BY t DESC LIMIT 1",[p,a],|r|Ok((r.get(0)?,r.get(1)?))).ok();
-                let (at, w) = last.unwrap_or((0, "[]".into()));
-                data.push(json!({"provider":p,"account":a,"observed":at,"windows":serde_json::from_str::<Value>(&w).unwrap(),"status":if !supported{"unsupported"}else if failed{"error"}else{"unavailable"}}));
+            windows.to_string()
+        });
+        let _ = write!(
+            out,
+            "{head},\"observed\":{},\"windows\":{},\"status\":\"ok\"}},",
+            r.get::<_, i64>(0)?,
+            filtered.as_deref().unwrap_or(data)
+        );
+    }
+    Ok(())
+}
+/// One window as [time, left, reset] points: the last reading per step, always splitting at resets.
+fn write_series(
+    c: &Connection,
+    out: &mut String,
+    (p, a): (&str, &str),
+    pool: &str,
+    bucket: &str,
+    from: i64,
+    step: i64,
+) -> rusqlite::Result<()> {
+    #[derive(Deserialize)]
+    struct Window {
+        pool: String,
+        id: String,
+        left: f64,
+        reset: Option<i64>,
+    }
+    let mut q = c.prepare(
+        "SELECT t,data FROM samples WHERE p=? AND a=? AND t>=? AND data!='null' ORDER BY t",
+    )?;
+    let mut rows = q.query(params![p, a, from])?;
+    let mut last: Option<(i64, f64, Option<i64>)> = None;
+    let mut emit = |(t, left, reset): (i64, f64, Option<i64>)| {
+        let _ = write!(out, "[{t},{left},{}],", Value::from(reset));
+    };
+    while let Some(r) = rows.next()? {
+        let Some(w) = serde_json::from_str::<Vec<Window>>(r.get_ref(1)?.as_str()?)
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.id == bucket && w.pool == pool))
+        else {
+            continue;
+        };
+        let point = (r.get::<_, i64>(0)?, w.left, w.reset);
+        if let Some(prev) = last {
+            // Providers may report the same reset a few seconds apart.
+            let same_window = match (prev.2, point.2) {
+                (Some(x), Some(y)) => (x - y).abs() < 120,
+                (x, y) => x == y,
+            };
+            if prev.0 / step != point.0 / step || !same_window {
+                emit(prev);
             }
         }
+        last = Some(point);
     }
-    json!({"schema":1,"host":cfg.host,"time":t,"demo":"","data":data})
+    if let Some(point) = last {
+        emit(point);
+    }
+    Ok(())
+}
+fn write_snapshot(
+    c: &Connection,
+    out: &mut String,
+    head: &str,
+    p: &str,
+    a: &str,
+    t: i64,
+) -> rusqlite::Result<()> {
+    let latest = |sql: &str| -> rusqlite::Result<Option<(i64, String)>> {
+        c.query_row(sql, [p, a], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    };
+    let newest = latest("SELECT t,data FROM samples WHERE p=? AND a=? ORDER BY t DESC LIMIT 1")?;
+    let failed = newest.as_ref().is_some_and(|(_, data)| data == "null");
+    let (at, windows, status) = match newest {
+        Some((at, data)) if !failed => {
+            let stale = t - at > 660;
+            (at, data, if stale { "stale" } else { "ok" })
+        }
+        _ => {
+            let (at, data) = latest(
+                "SELECT t,data FROM samples WHERE p=? AND a=? AND data!='null' ORDER BY t DESC LIMIT 1",
+            )?
+            .unwrap_or((0, "[]".into()));
+            let supported = matches!(p, "Antigravity" | "Codex" | "Claude" | "Grok Build");
+            let status = if !supported {
+                "unsupported"
+            } else if failed {
+                "error"
+            } else {
+                "unavailable"
+            };
+            (at, data, status)
+        }
+    };
+    let _ = write!(
+        out,
+        "{head},\"observed\":{at},\"windows\":{windows},\"status\":\"{status}\"}},"
+    );
+    Ok(())
 }
 fn authorized(cfg: &Config, token: &str) -> bool {
     cfg.clients.iter().fold(false, |ok, k| {
@@ -215,6 +444,28 @@ fn render_qr(uri: &str) -> String {
         .quiet_zone(true)
         .build()
 }
+const HOOK_BUSY: Duration = Duration::from_millis(200);
+/// Record a run once, filling in the model if an earlier hook call did not know it.
+fn record_run(c: &Connection, p: &str, a: &str, t: i64, id: &str, model: &str) -> Option<()> {
+    let known: Option<String> = c
+        .query_row(
+            "SELECT model FROM events WHERE p=? AND a=? AND id=?",
+            [p, a, id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()?;
+    if known.is_some_and(|m| model.is_empty() || m == model) {
+        return Some(());
+    }
+    c.execute(
+        "INSERT INTO events(p,a,t,id,model) VALUES(?,?,?,?,?)
+         ON CONFLICT(p,a,id) DO UPDATE SET model=excluded.model",
+        params![p, a, t, id, model],
+    )
+    .ok()?;
+    Some(())
+}
 // Deserialize only the hook name, opaque ID, and optional model. Discard every other field.
 fn codex_stop(directory: &std::path::Path) -> Option<()> {
     use std::io::Read;
@@ -234,16 +485,7 @@ fn codex_stop(directory: &std::path::Path) -> Option<()> {
     let cfg: Config =
         serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
     let alias = cfg.accounts.get("Codex")?;
-    let conn = Connection::open_with_flags(
-        directory.join("quota.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .ok()?;
-    conn.busy_timeout(Duration::from_millis(200)).ok()?;
-    let _ = conn.execute(
-        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
-        [],
-    );
+    let conn = open_db(directory.join("quota.db"), false, HOOK_BUSY).ok()?;
     conn.execute(
         "INSERT OR IGNORE INTO events(p,a,t,id,model) VALUES('Codex',?,?,?,?)",
         params![alias, now(), id, model],
@@ -274,26 +516,8 @@ fn grok_hook(directory: &std::path::Path) -> Option<()> {
     let cfg: Config =
         serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
     let alias = cfg.accounts.get("Grok Build")?;
-    let conn = Connection::open(directory.join("quota.db")).ok()?;
-    conn.busy_timeout(Duration::from_millis(200)).ok()?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
- CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
- CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,model TEXT NOT NULL DEFAULT '',PRIMARY KEY(p,a,id));
- CREATE INDEX IF NOT EXISTS chronological ON events(t);",
-    )
-    .ok()?;
-    let _ = conn.execute(
-        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
-        [],
-    );
-    conn.execute(
-        "INSERT INTO events(p,a,t,id,model) VALUES('Grok Build',?,?,?,?)
-         ON CONFLICT(p,a,id) DO UPDATE SET model=CASE WHEN excluded.model!='' THEN excluded.model ELSE events.model END",
-        params![alias, now(), id, model],
-    )
-    .ok()?;
-    Some(())
+    let conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
+    record_run(&conn, "Grok Build", alias, now(), &id, &model)
 }
 // Deserialize only rate_limits, optional model, and opaque session/turn ID from Claude Code JSON.
 fn claude_status(directory: &std::path::Path) -> Option<String> {
@@ -325,29 +549,13 @@ fn claude_status(directory: &std::path::Path) -> Option<String> {
     let cfg: Config =
         serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
     let alias = cfg.accounts.get("Claude")?;
-    let conn = Connection::open(directory.join("quota.db")).ok()?;
-    conn.busy_timeout(Duration::from_millis(200)).ok()?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
- CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
- CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,model TEXT NOT NULL DEFAULT '',PRIMARY KEY(p,a,id));
- CREATE INDEX IF NOT EXISTS chronological ON events(t);",
-    )
-    .ok()?;
-    let _ = conn.execute(
-        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
-        [],
-    );
+    let conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
     let t = now();
     if let Some(id) = event_id {
-        let _ = conn.execute(
-            "INSERT INTO events(p,a,t,id,model) VALUES('Claude',?,?,?,?)
-             ON CONFLICT(p,a,id) DO UPDATE SET model=CASE WHEN excluded.model!='' THEN excluded.model ELSE events.model END",
-            params![alias, t, id, model],
-        );
+        let _ = record_run(&conn, "Claude", alias, t, &id, &model);
     }
     let rows = rows?;
-    save(&conn, "Claude", alias, t, &json!(rows)).ok()?;
+    save_frequent(&conn, "Claude", alias, t, &json!(rows)).ok()?;
     let parts: Vec<String> = rows
         .iter()
         .filter_map(|w| {
@@ -423,7 +631,6 @@ fn query_top_models(c: &Connection, days: i64) -> Vec<(String, String, i64)> {
     .collect()
 }
 fn format_status(snap: &Value, top_models: &[(String, String, i64)]) -> String {
-    use std::fmt::Write as _;
     let host = snap["host"].as_str().unwrap_or("QuotaBar");
     let now_ts = snap["time"].as_i64().unwrap_or_else(now);
     let mut out = String::new();
@@ -857,7 +1064,7 @@ fn main() {
                 }
             }
         }
-        let snap = query(&c, &cfg, "snapshot");
+        let snap: Value = serde_json::from_str(&query(&c, &cfg, "snapshot")).unwrap();
         if status_json {
             println!("{}", serde_json::to_string_pretty(&snap).unwrap());
         } else {
@@ -910,71 +1117,214 @@ fn main() {
             });
         }
     }
-    println!("http://127.0.0.1:{}", cfg.port);
-    for req in server.incoming_requests() {
-        let header = |name: &str| {
-            req.headers()
-                .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                .map_or("", |h| h.value.as_str())
-        };
-        let origin = header("origin").to_owned();
-        let cors = cfg.origins.contains(&origin);
-        let path = req.url().split('?').next().unwrap();
-        let (code, mime, body) = if req.method() == &Method::Options && cors {
-            (204, "text/plain", String::new())
-        } else if req.method() != &Method::Get {
-            (405, "text/plain", String::new())
-        } else if let Some(route) = path.strip_prefix("/api/v1/") {
-            if !authorized(
-                &cfg,
-                header("authorization")
-                    .strip_prefix("Bearer ")
-                    .unwrap_or(""),
-            ) {
-                (401, "text/plain", String::new())
-            } else if !matches!(route, "snapshot" | "activity" | "history" | "health") {
-                (404, "text/plain", String::new())
-            } else {
-                (
-                    200,
-                    "application/json",
-                    query(&c, &cfg, &req.url()[8..]).to_string(),
-                )
-            }
-        } else {
-            match path {
-                "/" => (200, "text/html", include_str!("../web/index.html").into()),
-                "/icon.svg" => (200, "image/svg+xml", include_str!("../web/icon.svg").into()),
-                "/model.js" => (
-                    200,
-                    "text/javascript",
-                    include_str!("../mobile/model.js").into(),
-                ),
-                "/app.js" => (200, "text/javascript", include_str!("../web/app.js").into()),
-                "/style.css" => (200, "text/css", include_str!("../web/style.css").into()),
-                "/manifest.json" => (
-                    200,
-                    "application/manifest+json",
-                    include_str!("../web/manifest.json").into(),
-                ),
-                "/sw.js" => (200, "text/javascript", include_str!("../web/sw.js").into()),
-                _ => (404, "text/plain", String::new()),
-            }
-        };
-        let mut res = Response::from_string(body).with_status_code(code);
-        for (k,v) in [("Content-Type",mime),("Cache-Control","no-store"),("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; frame-ancestors 'none'"),("Access-Control-Allow-Headers","Authorization"),("Access-Control-Allow-Methods","GET")]{
- res.add_header(Header::from_bytes(k,v).unwrap());}
-        if cors {
-            res.add_header(Header::from_bytes("Access-Control-Allow-Origin", origin).unwrap());
+    thread::spawn(move || loop {
+        if let Err(err) = prune(&c, now()) {
+            eprintln!("quotabar: failed to remove old samples: {err}");
         }
-        let _ = req.respond(res);
+        thread::sleep(Duration::from_secs(3600));
+    });
+    println!("http://127.0.0.1:{}", cfg.port);
+    let shared = Arc::new((cfg, db_path));
+    let active = Arc::new(AtomicUsize::new(0));
+    for req in server.incoming_requests() {
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_REQUESTS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            let _ = req.respond(Response::empty(503));
+            continue;
+        }
+        let (shared, slot) = (shared.clone(), active.clone());
+        let worker = thread::Builder::new().stack_size(512 * 1024);
+        let spawned = worker.spawn(move || {
+            handle(req, &shared.0, &shared.1);
+            slot.fetch_sub(1, Ordering::AcqRel);
+        });
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
+}
+fn handle(req: Request, cfg: &Config, db_path: &Path) {
+    let header = |name: &str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+            .map_or("", |h| h.value.as_str())
+    };
+    let origin = header("origin").to_owned();
+    let cors = cfg.origins.contains(&origin);
+    let path = req.url().split('?').next().unwrap();
+    let (code, mime, body) = if req.method() == &Method::Options && cors {
+        (204, "text/plain", String::new())
+    } else if req.method() != &Method::Get {
+        (405, "text/plain", String::new())
+    } else if let Some(route) = path.strip_prefix("/api/v1/") {
+        if !authorized(
+            cfg,
+            header("authorization")
+                .strip_prefix("Bearer ")
+                .unwrap_or(""),
+        ) {
+            (401, "text/plain", String::new())
+        } else if !matches!(
+            route,
+            "snapshot" | "activity" | "runs" | "history" | "series" | "health"
+        ) {
+            (404, "text/plain", String::new())
+        } else {
+            (
+                200,
+                "application/json",
+                query(&db(db_path), cfg, &req.url()[8..]),
+            )
+        }
+    } else {
+        match path {
+            "/" => (200, "text/html", include_str!("../web/index.html").into()),
+            "/icon.svg" => (200, "image/svg+xml", include_str!("../web/icon.svg").into()),
+            "/model.js" => (
+                200,
+                "text/javascript",
+                include_str!("../mobile/model.js").into(),
+            ),
+            "/app.js" => (200, "text/javascript", include_str!("../web/app.js").into()),
+            "/style.css" => (200, "text/css", include_str!("../web/style.css").into()),
+            "/manifest.json" => (
+                200,
+                "application/manifest+json",
+                include_str!("../web/manifest.json").into(),
+            ),
+            "/sw.js" => (200, "text/javascript", include_str!("../web/sw.js").into()),
+            _ => (404, "text/plain", String::new()),
+        }
+    };
+    let mut res = Response::from_string(body).with_status_code(code);
+    for (k,v) in [("Content-Type",mime),("Cache-Control","no-store"),("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; frame-ancestors 'none'"),("Access-Control-Allow-Headers","Authorization"),("Access-Control-Allow-Methods","GET")]{
+ res.add_header(Header::from_bytes(k,v).unwrap());}
+    if cors {
+        res.add_header(Header::from_bytes("Access-Control-Allow-Origin", origin).unwrap());
+    }
+    let _ = req.respond(res);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn read(c: &Connection, cfg: &Config, path: &str) -> Value {
+        serde_json::from_str(&query(c, cfg, path)).unwrap()
+    }
+    fn lab() -> Config {
+        serde_json::from_value(
+            json!({"accounts":{"Grok Build":"a","Claude":"b"},"host":"Lab \"1\"","port":8787,"clients":[]}),
+        )
+        .unwrap()
+    }
+    fn window(left: f64, reset: i64) -> Value {
+        json!([{"pool":"default","id":"short","label":"5-hour","left":left,"reset":reset}])
+    }
+    #[test]
+    fn frequent_saves_keep_one_sample_per_interval() {
+        let c = db(":memory:");
+        let rows = || {
+            c.prepare("SELECT t FROM samples ORDER BY t")
+                .unwrap()
+                .query_map([], |r| r.get::<_, i64>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        save_frequent(&c, "Claude", "b", 3000, &window(80., 9000)).unwrap();
+        save_frequent(&c, "Claude", "b", 3059, &window(80., 9000)).unwrap();
+        assert_eq!(rows(), [3000]);
+        save_frequent(&c, "Claude", "b", 3060, &window(80., 9000)).unwrap();
+        assert_eq!(rows(), [3060]);
+        save_frequent(&c, "Claude", "b", 3061, &window(79., 9000)).unwrap();
+        assert_eq!(rows(), [3061]);
+        save_frequent(&c, "Claude", "b", 3300, &window(79., 9000)).unwrap();
+        assert_eq!(rows(), [3061, 3300]);
+    }
+    #[test]
+    fn dense_history_covers_the_whole_range() {
+        let (c, cfg, t) = (db(":memory:"), lab(), now());
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..20_000 {
+            save(&c, "Claude", "b", t - i * 30, &window(50., t)).unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let v = read(&c, &cfg, "history?provider=Claude&days=7");
+        let rows = v["data"].as_array().unwrap();
+        assert!(rows.len() >= 2000 && rows.len() <= 2002, "{}", rows.len());
+        assert_eq!(rows[0]["observed"], t);
+        assert_eq!(v["host"], "Lab \"1\"");
+    }
+    #[test]
+    fn series_is_compact_and_splits_at_resets() {
+        let (c, cfg, t) = (db(":memory:"), lab(), now());
+        for i in 0..2000 {
+            let reset = if i < 1000 { t } else { t - 300_000 };
+            save(
+                &c,
+                "Grok Build",
+                "a",
+                t - i * 300,
+                &window(50., reset + i % 3),
+            )
+            .unwrap();
+        }
+        let path = "series?provider=Grok%20Build&account=a&pool=default&bucket=short";
+        let v = read(&c, &cfg, path);
+        let points = v["data"].as_array().unwrap();
+        assert!(points.len() > 250 && points.len() < 310, "{}", points.len());
+        assert_eq!(points.last().unwrap(), &json!([t, 50, t]));
+        assert!(points
+            .windows(2)
+            .all(|w| w[0][0].as_i64() < w[1][0].as_i64()));
+        assert_eq!(read(&c, &cfg, "series?provider=Codex")["data"], json!([]));
+    }
+    #[test]
+    fn runs_match_activity() {
+        let (c, cfg, t) = (db(":memory:"), lab(), now());
+        for (i, model) in ["x", "x", "y", ""].iter().enumerate() {
+            record_run(&c, "Claude", "b", t, &format!("{i:032}"), model).unwrap();
+        }
+        record_run(&c, "Claude", "b", t, &format!("{:032}", 3), "z").unwrap();
+        record_run(&c, "Claude", "b", t, &format!("{:032}", 0), "").unwrap();
+        let slot = t / RUN_SLOT;
+        assert_eq!(
+            read(&c, &cfg, "runs")["data"],
+            json!([
+                {"provider":"Claude","account":"b","model":"x","runs":[slot,2]},
+                {"provider":"Claude","account":"b","model":"y","runs":[slot,1]},
+                {"provider":"Claude","account":"b","model":"z","runs":[slot,1]},
+            ])
+        );
+        assert_eq!(
+            read(&c, &cfg, "activity")["data"].as_array().unwrap().len(),
+            4
+        );
+    }
+    #[test]
+    fn upgrades_a_database_without_models() {
+        let path = std::env::temp_dir().join(format!("quotabar-upgrade-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE events(p TEXT,a TEXT,t INTEGER,id TEXT,PRIMARY KEY(p,a,id)); INSERT INTO events VALUES('Claude','b',1,'i');")
+            .unwrap();
+        for _ in 0..2 {
+            let c = db(&path);
+            let model: String = c
+                .query_row("SELECT model FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(model, "");
+        }
+        assert!(open_db(path.with_extension("missing"), false, HOOK_BUSY).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn query_values_are_decoded() {
+        assert_eq!(percent_decode("Grok%20Build+x%2B%zz%"), "Grok Build x+%zz%");
+        assert_eq!(percent_decode("%C3%A9é%é"), "éé%é");
+    }
     #[test]
     fn codex() {
         let v = json!({"result":{"rateLimits":{"primary":{"usedPercent":99,"windowDurationMins":300,"resetsAt":1234},"secondary":{"usedPercent":100,"windowDurationMins":10080}}}});
@@ -1004,11 +1354,11 @@ mod tests {
         .unwrap();
         let c = db(":memory:");
         save(&c, "Codex", "a", now() - 700, &json!([{"id":"a"}])).unwrap();
-        assert_eq!(query(&c, &cfg, "snapshot")["data"][0]["status"], "stale");
+        assert_eq!(read(&c, &cfg, "snapshot")["data"][0]["status"], "stale");
         save(&c, "Codex", "a", now(), &Value::Null).unwrap();
-        assert_eq!(query(&c, &cfg, "snapshot")["data"][0]["status"], "error");
+        assert_eq!(read(&c, &cfg, "snapshot")["data"][0]["status"], "error");
         assert_eq!(
-            query(&c, &cfg, "history?days=9")["data"]
+            read(&c, &cfg, "history?days=9")["data"]
                 .as_array()
                 .unwrap()
                 .len(),

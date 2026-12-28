@@ -184,7 +184,7 @@ else:
     assert 'Using existing config:' in setup_res.stdout
     assert 'http://127.0.0.1:9191/' in setup_res.stdout
     assert f"Local token (client #0): {cfg['clients'][0]}" in setup_res.stdout
-    assert 'open Devices -> leave URL blank' in setup_res.stdout
+    assert 'Open the dashboard and paste this token' in setup_res.stdout
     tok0=subprocess.run([binary,'token'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert tok0.stdout.strip()==cfg['clients'][0]
     tok1=subprocess.run([binary,'token','1'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
@@ -252,9 +252,29 @@ else:
         ids={row[0] for row in db.execute('SELECT id FROM events').fetchall()}
         assert ids=={'1'*32,'2'*32}
 
+    # 8b. Another project's config.json in the current directory is ignored.
+    other_cwd=base/'other'
+    other_cwd.mkdir()
+    (other_cwd/'config.json').write_text('{"name":"someone else","port":3000}')
+    other_status=subprocess.run([binary,'status'],cwd=other_cwd,env=env,text=True,capture_output=True,check=True)
+    assert 'QuotaBar · TestBox' in other_status.stdout
+    subprocess.run([binary,'hook','codex'],cwd=other_cwd,env=env,input=json.dumps(dict(hook_event_name='Stop',turn_id='3'*32)),text=True,capture_output=True,check=True)
+    with sqlite3.connect(data_dir/'quota.db') as db:
+        assert db.execute('SELECT COUNT(*) FROM events WHERE id=?',('3'*32,)).fetchone()==(1,)
+
+    # Uninstall must take its Codex and Grok hooks along, and nothing else.
+    codex_hooks=fake_home/'.codex'/'hooks.json'
+    grok_hooks=fake_home/'.grok'/'hooks'/'quotabar.json'
+    entry=lambda c:dict(hooks=[dict(type='command',command=c)])
+    for f in (codex_hooks,grok_hooks):f.parent.mkdir(parents=True)
+    codex_hooks.write_text(json.dumps(dict(hooks=dict(Stop=[entry('mine'),entry('"/x/quotabar" hook codex "/d"')]))))
+    grok_hooks.write_text(json.dumps(dict(hooks=dict(Stop=[entry('"/x/quotabar" hook grok "/d"')]))))
+
     # 9. quotabar uninstall removes service + only the '/' Tailscale Serve route, preserving data dir.
     uninst=subprocess.run([binary,'uninstall'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Data preserved at' in uninst.stdout
+    assert json.loads(codex_hooks.read_text())==dict(hooks=dict(Stop=[entry('mine')]))
+    assert not grok_hooks.exists()
     assert cfg_path.is_file()
     assert not serve_state.exists()
     assert 'tailscale serve --https=443 --set-path=/ off' in log_file.read_text()
