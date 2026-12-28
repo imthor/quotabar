@@ -47,7 +47,7 @@ assert.equal(
   ]),
   6,
 );
-const { mergeBuckets } = require("../mobile/model.js");
+const { mergeBuckets, topModels } = require("../mobile/model.js");
 const merged = mergeBuckets([
   row,
   { ...row, observed: t + 1, windows: [{ ...row.windows[0], left: 93 }] },
@@ -57,3 +57,15 @@ assert.deepEqual(
   [93, 0],
 );
 assert.equal(evaluate(merged[0], t + 1).state, "waiting");
+assert.deepEqual(
+  topModels([
+    { provider: "Claude", model: "Opus" },
+    { provider: "Claude", model: "Opus" },
+    { provider: "Codex", model: "gpt-5-codex" },
+    { provider: "Codex", model: "" },
+  ]),
+  [
+    { provider: "Claude", model: "Opus", count: 2, pct: 67 },
+    { provider: "Codex", model: "gpt-5-codex", count: 1, pct: 33 },
+  ],
+);

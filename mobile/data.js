@@ -50,6 +50,7 @@ function sample(start, mode) {
       time: t - id * 25237,
       provider: data[id % 3].provider,
       account: "Demo",
+      model: ["gpt-5-codex", "gemini-3-pro", "grok-4"][id % 3],
     })),
     offline: mode === "offline",
   };

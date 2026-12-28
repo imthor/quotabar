@@ -37,11 +37,16 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
             five_hour=dict(used_percentage=24.5,resets_at=1786099200),
             seven_day=dict(used_percentage=30.0,resets_at='2026-06-08T00:00:00Z'),
         ),
+        model=dict(id='claude-opus-4-6',display_name='Opus'),
+        session_id='c'*32,
         workspace='discard_this_fixture',
         transcript_path='discard_this_fixture',
     ))
     claude_res=subprocess.run([binary,'hook','claude',root],input=claude_payload,text=True,capture_output=True,check=True)
     assert claude_res.stdout.strip()=='5h 76% · 7d 70%' and claude_res.stderr==''
+    grok_payload=json.dumps(dict(hook_event_name='Stop',turn_id='d'*32,model='grok-4'))
+    grok_res=subprocess.run([binary,'hook','grok',root],input=grok_payload,text=True,capture_output=True,check=True)
+    assert json.loads(grok_res.stdout)=={} and grok_res.stderr==''
     p=subprocess.Popen([binary],cwd=root,env={**os.environ,'PATH':directory})
     try:
         for _ in range(80):
@@ -59,12 +64,17 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
         p.terminate()
         p.wait()
     for event in ['Stop','Stop','Interrupt']:
-        payload=json.dumps(dict(hook_event_name=event,turn_id=('a' if event=='Stop' else 'b')*32,last_assistant_message='discard_this_fixture',cwd='discard_this_fixture'))
+        payload=json.dumps(dict(hook_event_name=event,turn_id=('a' if event=='Stop' else 'b')*32,model='gpt-5-codex',last_assistant_message='discard_this_fixture',cwd='discard_this_fixture'))
         response=subprocess.run([binary,'hook','codex',root],input=payload,text=True,capture_output=True,check=True)
         assert json.loads(response.stdout)=={} and response.stderr==''
     import sqlite3
     with sqlite3.connect(root/'quota.db') as db:
-        assert db.execute('SELECT p,a,id FROM events').fetchall()==[('Codex','work','a'*32)]
+        rows_ev=set(db.execute('SELECT p,a,id,model FROM events').fetchall())
+        assert rows_ev=={
+            ('Codex','work','a'*32,'gpt-5-codex'),
+            ('Claude','work','c'*32,'Opus'),
+            ('Grok Build','work','d'*32,'grok-4'),
+        }
     for path in root.glob('quota.db*'):
         assert b'discard_this_fixture' not in path.read_bytes()
     pair=subprocess.run([binary,'pair','https://lab.tail123.ts.net'],cwd=root,text=True,capture_output=True,check=True)
@@ -76,6 +86,8 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
     assert 'QuotaBar · Lab' in st_text.stdout
     assert 'Codex (work)' in st_text.stdout and 'Claude (work)' in st_text.stdout
     assert 'Grok Build (work)' in st_text.stdout and '█' in st_text.stdout
+    assert 'Top models (30d)' in st_text.stdout
+    assert 'Opus (Claude)' in st_text.stdout and 'gpt-5-codex (Codex)' in st_text.stdout and 'grok-4 (Grok Build)' in st_text.stdout
     st_json=json.loads(subprocess.run([binary,'status','--json'],cwd=root,text=True,capture_output=True,check=True).stdout)
     assert st_json['host']=='Lab' and len(st_json['data'])==4
     st_live=subprocess.run([binary,'status','--live','--json'],cwd=root,env={**os.environ,'PATH':directory},text=True,capture_output=True,check=True)

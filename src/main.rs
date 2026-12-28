@@ -32,11 +32,40 @@ fn db(path: impl AsRef<Path>) -> Connection {
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
- CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,PRIMARY KEY(p,a,id));
+ CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,model TEXT NOT NULL DEFAULT '',PRIMARY KEY(p,a,id));
  CREATE INDEX IF NOT EXISTS chronological ON events(t);",
     )
     .unwrap();
+    let _ = c.execute(
+        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     c
+}
+fn sanitize_model(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect()
+}
+fn extract_model(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return sanitize_model(s);
+    }
+    for key in ["display_name", "id", "name"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let clean = sanitize_model(s);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    String::new()
+}
+fn normalize_hex_id(raw: &str) -> Option<String> {
+    let id = raw.replace('-', "").to_ascii_lowercase();
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 fn save(c: &Connection, p: &str, a: &str, t: i64, rows: &Value) -> rusqlite::Result<()> {
     let tx = c.unchecked_transaction()?;
@@ -64,8 +93,23 @@ fn query(c: &Connection, cfg: &Config, path: &str) -> Value {
         .clamp(1, 30);
     for (p, a) in &cfg.accounts {
         if route == "activity" {
-            let mut q=c.prepare("SELECT t,id FROM events WHERE p=? AND a=? AND t>=? ORDER BY t DESC LIMIT 50000").unwrap();
-            for x in q.query_map(params![p,a,t-366*86400],|r|Ok(json!({"provider":p,"account":a,"time":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?}))).unwrap(){data.push(x.unwrap())}
+            let mut q = c
+                .prepare("SELECT t,id,model FROM events WHERE p=? AND a=? AND t>=? ORDER BY t DESC LIMIT 50000")
+                .unwrap();
+            for x in q
+                .query_map(params![p, a, t - 366 * 86400], |r| {
+                    Ok(json!({
+                        "provider": p,
+                        "account": a,
+                        "time": r.get::<_, i64>(0)?,
+                        "id": r.get::<_, String>(1)?,
+                        "model": r.get::<_, String>(2)?,
+                    }))
+                })
+                .unwrap()
+            {
+                data.push(x.unwrap())
+            }
         } else if route == "snapshot" || route == "history" {
             let history = route == "history";
             if history
@@ -171,22 +215,22 @@ fn render_qr(uri: &str) -> String {
         .quiet_zone(true)
         .build()
 }
-// Deserialize only the hook name and opaque ID. Discard every other field.
+// Deserialize only the hook name, opaque ID, and optional model. Discard every other field.
 fn codex_stop(directory: &std::path::Path) -> Option<()> {
     use std::io::Read;
     #[derive(Deserialize)]
     struct Stop {
         hook_event_name: String,
         turn_id: String,
+        #[serde(default)]
+        model: Value,
     }
     let stop: Stop = serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
-    let id = stop.turn_id.replace('-', "").to_ascii_lowercase();
-    if stop.hook_event_name != "Stop"
-        || id.len() != 32
-        || !id.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    let id = normalize_hex_id(&stop.turn_id)?;
+    if stop.hook_event_name != "Stop" {
         return None;
     }
+    let model = extract_model(&stop.model);
     let cfg: Config =
         serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
     let alias = cfg.accounts.get("Codex")?;
@@ -196,23 +240,88 @@ fn codex_stop(directory: &std::path::Path) -> Option<()> {
     )
     .ok()?;
     conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    let _ = conn.execute(
+        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     conn.execute(
-        "INSERT OR IGNORE INTO events VALUES('Codex',?,?,?)",
-        params![alias, now(), id],
+        "INSERT OR IGNORE INTO events(p,a,t,id,model) VALUES('Codex',?,?,?,?)",
+        params![alias, now(), id, model],
     )
     .ok()?;
     Some(())
 }
-// Deserialize only rate_limits from Claude Code statusLine JSON. Discard every other field.
+// Deserialize only hook_event_name, opaque turn/session ID, and optional model from Grok hooks.
+fn grok_hook(directory: &std::path::Path) -> Option<()> {
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct Hook {
+        #[serde(default)]
+        hook_event_name: String,
+        #[serde(default)]
+        turn_id: String,
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        model: Value,
+    }
+    let hook: Hook = serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
+    if !matches!(hook.hook_event_name.as_str(), "Stop" | "SessionEnd") {
+        return None;
+    }
+    let id = normalize_hex_id(&hook.turn_id).or_else(|| normalize_hex_id(&hook.session_id))?;
+    let model = extract_model(&hook.model);
+    let cfg: Config =
+        serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
+    let alias = cfg.accounts.get("Grok Build")?;
+    let conn = Connection::open(directory.join("quota.db")).ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+ CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
+ CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,model TEXT NOT NULL DEFAULT '',PRIMARY KEY(p,a,id));
+ CREATE INDEX IF NOT EXISTS chronological ON events(t);",
+    )
+    .ok()?;
+    let _ = conn.execute(
+        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    conn.execute(
+        "INSERT INTO events(p,a,t,id,model) VALUES('Grok Build',?,?,?,?)
+         ON CONFLICT(p,a,id) DO UPDATE SET model=CASE WHEN excluded.model!='' THEN excluded.model ELSE events.model END",
+        params![alias, now(), id, model],
+    )
+    .ok()?;
+    Some(())
+}
+// Deserialize only rate_limits, optional model, and opaque session/turn ID from Claude Code JSON.
 fn claude_status(directory: &std::path::Path) -> Option<String> {
     use std::io::Read;
     #[derive(Deserialize)]
     struct Payload {
+        #[serde(default)]
         rate_limits: Value,
+        #[serde(default)]
+        model: Value,
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        turn_id: String,
     }
     let payload: Payload =
         serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
-    let rows = adapters::parse("Claude", &json!({"rate_limits": payload.rate_limits}))?;
+    let rows = if payload.rate_limits.is_null() {
+        None
+    } else {
+        adapters::parse("Claude", &json!({"rate_limits": payload.rate_limits}))
+    };
+    let model = extract_model(&payload.model);
+    let event_id =
+        normalize_hex_id(&payload.turn_id).or_else(|| normalize_hex_id(&payload.session_id));
+    if rows.is_none() && (event_id.is_none() || model.is_empty()) {
+        return None;
+    }
     let cfg: Config =
         serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
     let alias = cfg.accounts.get("Claude")?;
@@ -221,11 +330,24 @@ fn claude_status(directory: &std::path::Path) -> Option<String> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS samples(p TEXT,a TEXT,t INTEGER,data TEXT,PRIMARY KEY(p,a,t));
- CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,PRIMARY KEY(p,a,id));
+ CREATE TABLE IF NOT EXISTS events(p TEXT,a TEXT,t INTEGER,id TEXT,model TEXT NOT NULL DEFAULT '',PRIMARY KEY(p,a,id));
  CREATE INDEX IF NOT EXISTS chronological ON events(t);",
     )
     .ok()?;
-    save(&conn, "Claude", alias, now(), &json!(rows)).ok()?;
+    let _ = conn.execute(
+        "ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let t = now();
+    if let Some(id) = event_id {
+        let _ = conn.execute(
+            "INSERT INTO events(p,a,t,id,model) VALUES('Claude',?,?,?,?)
+             ON CONFLICT(p,a,id) DO UPDATE SET model=CASE WHEN excluded.model!='' THEN excluded.model ELSE events.model END",
+            params![alias, t, id, model],
+        );
+    }
+    let rows = rows?;
+    save(&conn, "Claude", alias, t, &json!(rows)).ok()?;
     let parts: Vec<String> = rows
         .iter()
         .filter_map(|w| {
@@ -280,7 +402,27 @@ fn format_age(now_ts: i64, observed: i64) -> String {
         format!("{}d ago", diff / 86400)
     }
 }
-fn format_status(snap: &Value) -> String {
+fn query_top_models(c: &Connection, days: i64) -> Vec<(String, String, i64)> {
+    let cutoff = now() - days * 86400;
+    let Ok(mut q) = c.prepare(
+        "SELECT p, model, COUNT(*) AS n FROM events WHERE t>=? AND model!='' GROUP BY p, model ORDER BY n DESC, model ASC LIMIT 8",
+    ) else {
+        return vec![];
+    };
+    q.query_map([cutoff], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })
+    .ok()
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect()
+}
+fn format_status(snap: &Value, top_models: &[(String, String, i64)]) -> String {
     use std::fmt::Write as _;
     let host = snap["host"].as_str().unwrap_or("QuotaBar");
     let now_ts = snap["time"].as_i64().unwrap_or_else(now);
@@ -315,6 +457,9 @@ fn format_status(snap: &Value) -> String {
                 label_width = label_width.max(window_label(w, multi_pool).chars().count());
             }
         }
+    }
+    for (p, m, _) in top_models {
+        label_width = label_width.max(format!("{m} ({p})").chars().count());
     }
     label_width = label_width.min(34);
     let line_width = (label_width + 40).max(56);
@@ -393,6 +538,26 @@ fn format_status(snap: &Value) -> String {
             }
         }
     }
+    if !top_models.is_empty() {
+        let total: i64 = top_models.iter().map(|(_, _, n)| *n).sum();
+        let _ = writeln!(&mut out, "\nTop models (30d)");
+        for (p, m, n) in top_models {
+            let pct = if total > 0 {
+                (*n as f64 * 100.0) / total as f64
+            } else {
+                0.0
+            };
+            let filled = ((pct / 5.0).round() as usize).min(20);
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+            let label = format!("{m} ({p})");
+            let _ = writeln!(
+                &mut out,
+                "  {label:<label_width$} [{bar}] {:>3}%  ({n} {})",
+                pct.round() as i64,
+                if *n == 1 { "run" } else { "runs" }
+            );
+        }
+    }
     if any_unavailable {
         let _ = writeln!(
             &mut out,
@@ -412,8 +577,8 @@ Usage:
   quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
-  quotabar hook <claude|codex> [dir]   Provider hook handler (reads JSON on stdin)
-  quotabar record <provider> <hex-id>  Record a completed run event",
+  quotabar hook <claude|codex|grok> [dir] Provider hook handler (reads JSON on stdin)
+  quotabar record <provider> <hex-id> [model] Record a completed run event",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -474,13 +639,21 @@ fn main() {
                 let _ = codex_stop(&dir);
                 println!("{{}}");
             }
+            Some("grok") => {
+                let dir = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(setup::resolve_data_dir);
+                let _ = grok_hook(&dir);
+                println!("{{}}");
+            }
             Some("-h" | "--help") | None => {
                 println!(
-                    "Usage: quotabar hook <claude|codex> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude  Claude Code statusLine hook (records 5h/7d rate limits)\n  codex   Codex Stop hook (records completed run events)"
+                    "Usage: quotabar hook <claude|codex|grok> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude  Claude Code statusLine hook (records 5h/7d rate limits & model)\n  codex   Codex Stop hook (records completed run events & optional model)\n  grok    Grok Build Stop/SessionEnd hook (records completed run events & model)"
                 );
             }
             Some(other) => {
-                eprintln!("Unknown hook target: {other} (expected `claude` or `codex`)");
+                eprintln!("Unknown hook target: {other} (expected `claude`, `codex`, or `grok`)");
                 std::process::exit(2);
             }
         }
@@ -687,17 +860,19 @@ fn main() {
         if status_json {
             println!("{}", serde_json::to_string_pretty(&snap).unwrap());
         } else {
-            print!("{}", format_status(&snap));
+            let models = query_top_models(&c, 30);
+            print!("{}", format_status(&snap, &models));
         }
         return;
     }
     if args.first().is_some_and(|s| s == "record") {
         let p = &args[1];
         let id = &args[2];
+        let model = args.get(3).map(|s| sanitize_model(s)).unwrap_or_default();
         assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
         c.execute(
-            "INSERT OR IGNORE INTO events VALUES(?,?,?,?)",
-            params![p, cfg.accounts[p], now(), id],
+            "INSERT OR IGNORE INTO events(p,a,t,id,model) VALUES(?,?,?,?,?)",
+            params![p, cfg.accounts[p], now(), id, model],
         )
         .unwrap();
         return;
@@ -892,13 +1067,20 @@ mod tests {
                 }
             ]
         });
-        let rendered = format_status(&snap);
+        let models = vec![
+            ("Claude".into(), "Opus".into(), 34),
+            ("Codex".into(), "gpt-5-codex".into(), 16),
+        ];
+        let rendered = format_status(&snap, &models);
         assert!(rendered.contains("QuotaBar · Studio"));
         assert!(rendered.contains("Codex (work)"));
         assert!(rendered.contains("ok · 2m ago"));
         assert!(rendered.contains("[████████████████░░░░]  80%  resets in 42m"));
         assert!(rendered.contains("resets in 2d 4h"));
         assert!(rendered.contains("Claude (default)"));
+        assert!(rendered.contains("Top models (30d)"));
+        assert!(rendered.contains("Opus (Claude)"));
+        assert!(rendered.contains("(34 runs)"));
         assert!(rendered.contains("quotabar status --live"));
     }
     #[test]

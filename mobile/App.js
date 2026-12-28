@@ -28,7 +28,7 @@ import {
   points,
   parsePairingCode,
 } from "./data";
-import { burn } from "./model";
+import { burn, topModels } from "./model";
 import { endpoint, release } from "./updates";
 import config from "./app.json";
 
@@ -799,6 +799,14 @@ function Dashboard() {
       );
     }
     const high = Math.max(...hours);
+    const models = topModels(
+      events.filter(
+        (e) =>
+          (!device || e.host === device) &&
+          (!agent || agent === e.provider + " · " + e.account) &&
+          (!day || day === local(date(e.time))),
+      ),
+    );
     return (
       <>
         {filters}
@@ -824,6 +832,28 @@ function Dashboard() {
               (Object.entries(days).sort((a, b) => b[1] - a[1])[0]?.[0] || "—"),
           )}
         </View>
+        {models.length > 0 && (
+          <View style={card}>
+            {title("Top models")}
+            {models.slice(0, 8).map((m) => (
+              <View
+                key={m.provider + ":" + m.model}
+                style={{ ...row, marginVertical: 4 }}
+              >
+                <View style={{ flex: 1 }}>
+                  {text(m.model, { fontWeight: "600" })}
+                  {small(
+                    m.provider +
+                      " · " +
+                      m.count +
+                      (m.count === 1 ? " run" : " runs"),
+                  )}
+                </View>
+                {text(m.pct + "%", { fontWeight: "700" })}
+              </View>
+            ))}
+          </View>
+        )}
         <View style={card}>
           {title(day || "Hourly pattern")}
           {day !== "" && button("All days", () => setDay(""))}

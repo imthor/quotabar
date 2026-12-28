@@ -284,7 +284,20 @@
     }
     const busiest = Object.entries(days).sort((a, b) => b[1] - a[1])[0];
     const peak = (a) => a.indexOf(Math.max(...a));
-    return `<section><h3>Cooking activity</h3><small>${compact || !year ? "Last 12 weeks" : "Last year"} · ${count ? count + " recorded runs" : "Run data unavailable"}</small><div class="grid">${cells}</div><small>Gray · no data　Light → dark · more runs</small><p>Streak ${current} days · Best ${longest} days</p><p>${busiest ? "Busiest day · " + busiest[0] + " · " + busiest[1] + " runs" : ""}</p>${compact ? "" : `<button id="year">${year ? "12 weeks" : "Full year"}</button><button id="clear">All days</button><h2>${day || "Hourly pattern"} · ${hours.reduce((a, b) => a + b)} runs</h2>${bars(hours)}<small>00:00 → 23:00 · Local time</small><p>${Math.max(...hours) ? "Busiest hour " + peak(hours) + ":00" : ""}</p>${[...parts].map(([p, n]) => esc(p) + " · " + n + " runs").join("<br>")}<h2>Last four weeks</h2><div class="grid">${pattern.map((n, i) => '<button style="' + color(n) + '" title="' + ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i % 7] + " " + Math.floor(i / 7) + ":00 · " + n + '"></button>').join("")}</div><small>Sunday–Saturday ↓ · 00–23 →</small>`}</section>`;
+    const models = topModels(
+      selected.filter((e) => !day || day === local(date(e.time))),
+    );
+    const modelsHtml = models.length
+      ? `<h2>Top models</h2>` +
+        models
+          .slice(0, 8)
+          .map(
+            (m) =>
+              `<div class="row"><div><b>${esc(m.model)}</b><small>${esc(m.provider)} · ${m.count} ${m.count === 1 ? "run" : "runs"}</small></div><strong>${m.pct}%</strong></div>`,
+          )
+          .join("")
+      : "";
+    return `<section><h3>Cooking activity</h3><small>${compact || !year ? "Last 12 weeks" : "Last year"} · ${count ? count + " recorded runs" : "Run data unavailable"}</small><div class="grid">${cells}</div><small>Gray · no data　Light → dark · more runs</small><p>Streak ${current} days · Best ${longest} days</p><p>${busiest ? "Busiest day · " + busiest[0] + " · " + busiest[1] + " runs" : ""}</p>${compact ? "" : `<button id="year">${year ? "12 weeks" : "Full year"}</button><button id="clear">All days</button>${modelsHtml}<h2>${day || "Hourly pattern"} · ${hours.reduce((a, b) => a + b)} runs</h2>${bars(hours)}<small>00:00 → 23:00 · Local time</small><p>${Math.max(...hours) ? "Busiest hour " + peak(hours) + ":00" : ""}</p>${[...parts].map(([p, n]) => esc(p) + " · " + n + " runs").join("<br>")}<h2>Last four weeks</h2><div class="grid">${pattern.map((n, i) => '<button style="' + color(n) + '" title="' + ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i % 7] + " " + Math.floor(i / 7) + ":00 · " + n + '"></button>').join("")}</div><small>Sunday–Saturday ↓ · 00–23 →</small>`}</section>`;
   }
   function bars(values) {
     const max = Math.max(1, ...values);

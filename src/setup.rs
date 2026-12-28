@@ -482,6 +482,67 @@ pub fn configure_codex_stop_hook(
     Ok(format!("configured in {}", hooks_path.display()))
 }
 
+pub fn configure_grok_hook(
+    hooks_path: &Path,
+    exe: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let mut root: Value = if hooks_path.is_file() {
+        let raw = fs::read_to_string(hooks_path)
+            .map_err(|e| format!("Failed to read {}: {e}", hooks_path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not valid JSON: {e}", hooks_path.display()))?
+    } else {
+        json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a JSON object", hooks_path.display()))?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("`hooks` in {} must be a JSON object", hooks_path.display()))?;
+    let stop = hooks
+        .entry("Stop")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("`hooks.Stop` in {} must be an array", hooks_path.display()))?;
+
+    let already = stop.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|cmd| cmd.contains("quotabar") && cmd.contains("hook grok"))
+                })
+            })
+    });
+    if already {
+        return Ok("already configured".into());
+    }
+
+    let cmd = format!("\"{}\" hook grok \"{}\"", exe.display(), data_dir.display());
+    stop.push(json!({
+        "hooks": [{
+            "type": "command",
+            "command": cmd
+        }]
+    }));
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize {}: {e}", hooks_path.display()))?;
+    fs::write(hooks_path, pretty + "\n")
+        .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))?;
+    Ok(format!("configured in {}", hooks_path.display()))
+}
+
 #[cfg(target_os = "macos")]
 fn current_uid(path: &Path) -> u32 {
     fs::metadata(path)
@@ -897,6 +958,22 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
                 match configure_codex_stop_hook(&hooks_path, &exe, &data_dir) {
                     Ok(msg) => println!("Codex Stop hook: {msg}"),
                     Err(err) => eprintln!("Warning: could not configure Codex Stop hook: {err}"),
+                }
+            }
+        }
+
+        if interactive && accounts.contains_key("Grok Build") {
+            let hooks_path = home.join(".grok").join("hooks").join("quotabar.json");
+            if prompt_yes_no(
+                &format!(
+                    "Configure Grok Build Stop hook for Cooking & model tracking in {}?",
+                    hooks_path.display()
+                ),
+                false,
+            ) {
+                match configure_grok_hook(&hooks_path, &exe, &data_dir) {
+                    Ok(msg) => println!("Grok Build hook: {msg}"),
+                    Err(err) => eprintln!("Warning: could not configure Grok Build hook: {err}"),
                 }
             }
         }

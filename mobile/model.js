@@ -96,5 +96,36 @@ function burn(points) {
   }
   return total;
 }
+function topModels(events) {
+  const counts = new Map();
+  let total = 0;
+  for (const e of events) {
+    const model = typeof e.model === "string" ? e.model.trim() : "";
+    if (!model) continue;
+    const provider = typeof e.provider === "string" ? e.provider : "";
+    const k = key(provider, model);
+    const prev = counts.get(k);
+    counts.set(k, {
+      provider,
+      model,
+      count: (prev ? prev.count : 0) + 1,
+    });
+    total++;
+  }
+  return [...counts.values()]
+    .sort((a, b) => b.count - a.count || a.model.localeCompare(b.model))
+    .map((m) => ({
+      ...m,
+      pct: total ? Math.round((m.count * 100) / total) : 0,
+    }));
+}
 if (typeof module !== "undefined")
-  module.exports = { mergeBuckets, latest, evaluate, summary, burn, bucket };
+  module.exports = {
+    mergeBuckets,
+    latest,
+    evaluate,
+    summary,
+    burn,
+    bucket,
+    topModels,
+  };
