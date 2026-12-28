@@ -2,7 +2,7 @@
   "expo": {
     "name": "QuotaBar",
     "slug": "quotabar",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "newArchEnabled": false,
     "userInterfaceStyle": "automatic",
     "updates": {
@@ -10,7 +10,7 @@
     },
     "android": {
       "package": "app.privatequota",
-      "versionCode": 3,
+      "versionCode": 4,
       "allowBackup": false,
       "permissions": [
         "android.permission.INTERNET",
