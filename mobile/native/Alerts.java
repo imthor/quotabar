@@ -13,6 +13,7 @@ public class Alerts extends BroadcastReceiver {
 
   public void onReceive(Context c, Intent i) {
     restore(c);
+    Refresh.update(c);
   }
 
   static PendingIntent alarm(Context c, String id) {

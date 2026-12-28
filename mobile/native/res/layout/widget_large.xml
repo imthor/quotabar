@@ -1,0 +1,9 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/row" android:orientation="vertical" android:gravity="center_vertical" android:layout_width="match_parent" android:layout_height="62dp">
+<LinearLayout android:gravity="center_vertical" android:layout_width="match_parent" android:layout_height="wrap_content">
+<ImageView android:id="@+id/logo" android:layout_width="20dp" android:layout_height="20dp"/>
+<TextView android:id="@+id/name" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="8dp" android:maxLines="1" android:ellipsize="end" android:textSize="14sp"/>
+<TextView android:id="@+id/percent" android:layout_marginStart="8dp" android:layout_width="wrap_content" android:layout_height="wrap_content" android:maxLines="1" android:textSize="16sp" android:textStyle="bold"/>
+</LinearLayout>
+<ProgressBar android:id="@+id/bar" style="@android:style/Widget.ProgressBar.Horizontal" android:progressDrawable="@drawable/widget_bar" android:minHeight="4dp" android:maxHeight="4dp" android:layout_width="match_parent" android:layout_height="4dp" android:layout_marginVertical="3dp"/>
+<TextView android:id="@+id/detail" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxLines="1" android:ellipsize="end" android:textSize="12sp"/>
+</LinearLayout>

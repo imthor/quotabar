@@ -117,6 +117,16 @@ assert.deepEqual(
 );
 assert.equal(confirmed.reminders[id].title, "Codex 5-hour (Work)");
 
+// One switch covers every limit, except muted and unused ones.
+const used = tool("Codex", 50, at + 60);
+assert.equal(schedule({}, [used], {}).pending.length, 1);
+assert.equal(schedule({}, [used], { [id]: true }).pending.length, 0);
+assert.equal(schedule({}, [tool("Codex", 100)], {}).pending.length, 0);
+assert.deepEqual(
+  schedule(due, [tool("Codex", 100)], {}).pending.map((p) => p.confirmed),
+  [true],
+);
+
 // Runs seen by two devices count once; totals add up.
 const event = {
   provider: "Claude",

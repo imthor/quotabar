@@ -2,7 +2,11 @@ const {
   account,
   clock,
   fetchRuns,
+  key,
+  label,
+  level,
   mergeRuns,
+  note,
   percent,
   sample,
   seriesPath,
@@ -99,37 +103,66 @@ function migrate(saved) {
     hosts,
     cache,
     selected: saved.selected || {},
+    notifyAll: !!saved.notifyAll,
+    muted: saved.muted || {}, // Windows turned off while notifyAll is on.
     runs: saved.runs || null,
     appearance: saved.appearance || "system",
     updateMeta: saved.updateMeta,
   };
 }
-// One line per tool for the home screen widget. `until` is when that line stops being true.
+// What the home screen widget shows for each tool. `until` is when it stops being true.
 function glance(rows) {
   return rows.map((r) => {
-    if (r.state === "unknown") return { text: `${r.provider}, no recent data` };
-    if (r.state === "waiting")
-      return isFinite(r.at)
-        ? {
-            text: `${r.provider} out until ${clock(r.at)}`,
-            until: r.at,
-            after: `${r.provider} should be back`,
-          }
-        : { text: `${r.provider} out` };
+    const several = rows.filter((x) => x.provider === r.provider).length > 1,
+      same = {
+        provider: r.provider,
+        name: several ? `${r.provider} (${r.account})` : r.provider,
+      };
     // The tightest window decides how much a pool has left. Show the best pool.
     const pools = [...new Set(r.windows.map((w) => w.pool))].filter(
       (p, _, all) => p !== "*" || all.length === 1,
     );
-    const left = Math.max(
-      ...pools.map((p) =>
-        Math.min(
-          ...r.windows
-            .filter((w) => w.pool === p || w.pool === "*")
-            .map((w) => w.left),
-        ),
-      ),
-    );
-    return { text: `${r.provider} ${percent(left)} left` };
+    const best = pools
+      .map((p) => {
+        const windows = r.windows.filter((w) => w.pool === p || w.pool === "*");
+        return {
+          tool: key(r.provider, r.account, p),
+          w: windows.reduce((a, b) => (b.left < a.left ? b : a)),
+          ready: windows.every((w) => w.state === "ready"),
+        };
+      })
+      .sort((a, b) => b.ready - a.ready || b.w.left - a.w.left)[0];
+    if (!best)
+      return {
+        ...same,
+        tool: "",
+        left: 0,
+        percent: "–",
+        level: "old",
+        detail: note(r),
+      };
+    const { tool, w } = best,
+      shown = { ...same, tool, left: w.left, percent: percent(w.left) };
+    if (r.state === "waiting")
+      return isFinite(r.at)
+        ? {
+            ...shown,
+            level: "out",
+            detail: `Back ${clock(r.at)}`,
+            until: r.at,
+          }
+        : { ...shown, level: "out", detail: "Out" };
+    return {
+      ...shown,
+      level: r.state === "unknown" ? "old" : level(w),
+      detail:
+        r.state === "unknown"
+          ? `Updated ${clock(w.observed ?? r.observed)}`
+          : w.reset
+            ? `${label(w)} resets ${clock(w.reset)}`
+            : label(w),
+      ...(w.reset && { until: w.reset }),
+    };
   });
 }
 function parsePairingCode(raw) {

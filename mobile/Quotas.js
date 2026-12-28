@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, Switch, View, useWindowDimensions } from "react-native";
+import { Pressable, View, useWindowDimensions } from "react-native";
 import {
   DAY,
   clock,
@@ -20,10 +20,11 @@ import {
   Choices,
   Heading,
   Icon,
-  Link,
+  Late,
   PADDING,
   Small,
   Subheading,
+  SwitchRow,
   Txt,
   row,
   useTheme,
@@ -322,46 +323,28 @@ function Window({ w, days, data, alert, onAlert }) {
         )}
       </View>
       {(w.reset > now() || alert) && (
-        <Pressable
-          accessibilityRole="switch"
-          accessibilityState={{ checked: alert }}
-          onPress={() => onAlert(!alert)}
-          style={{ ...row, minHeight: 48, justifyContent: "space-between" }}
-        >
-          <Txt>Notify me when it resets</Txt>
-          <Toggle value={alert} />
-        </Pressable>
+        <SwitchRow
+          label="Notify me when it resets"
+          value={alert}
+          onChange={onAlert}
+        />
       )}
     </View>
   );
 }
-function Toggle({ value }) {
-  const c = useTheme();
-  // The whole row is the control, so touches pass through the switch.
-  return (
-    <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
-      <Switch
-        value={value}
-        trackColor={{ true: c.accent, false: c.line }}
-        thumbColor={value ? c.onAccent : c.sub}
-      />
-    </View>
-  );
-}
-
 export function Tool({
   line,
   days,
   onDays,
   series,
-  selected,
+  notified,
   onAlert,
   late,
   onAllowExact,
   onBack,
 }) {
   const c = useTheme(),
-    alerts = line.windows.some((w) => selected[w.key]);
+    alerts = line.windows.some(notified);
   return (
     <View style={{ gap: 20 }}>
       <Pressable
@@ -392,16 +375,11 @@ export function Tool({
           w={w}
           days={days}
           data={series(w, days)}
-          alert={!!selected[w.key]}
+          alert={notified(w)}
           onAlert={(on) => onAlert(line.r, w, on)}
         />
       ))}
-      {alerts && late && (
-        <View>
-          <Small>Android may deliver these notifications late.</Small>
-          <Link label="Allow exact alarms" onPress={onAllowExact} />
-        </View>
-      )}
+      {alerts && late && <Late onAllow={onAllowExact} />}
     </View>
   );
 }

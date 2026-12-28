@@ -118,6 +118,16 @@ android.packagingOptions.resources.excludes += [
         "app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED",
       ]),
     ];
+    app.service = [
+      ...(app.service || []).filter((s) => s.$["android:name"] !== ".Refresh"),
+      {
+        $: {
+          "android:name": ".Refresh",
+          "android:exported": "false",
+          "android:permission": "android.permission.BIND_JOB_SERVICE",
+        },
+      },
+    ];
     app.provider = [
       ...(app.provider || []).filter(
         (r) => r.$["android:authorities"] !== "app.privatequota.updates",
@@ -160,6 +170,13 @@ android.packagingOptions.resources.excludes += [
       fs.cpSync(path.join(src, "res"), path.join(dest, "res"), {
         recursive: true,
       });
+      const logos = path.join(dest, "res/drawable-nodpi");
+      fs.mkdirSync(logos, { recursive: true });
+      for (const tool of ["claude", "codex", "grok", "antigravity"])
+        fs.copyFileSync(
+          path.join(__dirname, "images", tool + ".png"),
+          path.join(logos, `tool_${tool}.png`),
+        );
       for (const file of fs.readdirSync(src).filter((f) => f.endsWith(".java")))
         fs.copyFileSync(
           path.join(src, file),

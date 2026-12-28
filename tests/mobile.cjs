@@ -42,12 +42,21 @@ async function run() {
     ["ready", "waiting", "ready"],
   );
   const lines = glance(rows);
-  assert.equal(lines[0].text, "Claude 70% left");
-  assert.match(lines[1].text, /^Codex out until /);
+  assert.equal(lines[0].name, "Claude");
+  assert.equal(lines[0].percent, "70%");
+  assert.match(lines[0].detail, /^Weekly resets /);
+  assert.equal(lines[1].level, "out");
+  assert.match(lines[1].detail, /^Back /);
   assert.ok(lines[1].until > now());
+  assert.equal(lines[2].level, "low");
+  const offline = glance(collect([host], cache, { [url]: "offline" }))[0];
+  assert.equal(offline.level, "old");
+  assert.match(offline.detail, /^Updated /);
+  const none = { ...rows[0], windows: [], state: "unknown", observed: 0 };
+  assert.equal(glance([none])[0].percent, "–");
   assert.equal(
-    glance(collect([host], cache, { [url]: "offline" }))[0].text,
-    "Claude, no recent data",
+    glance([rows[0], { ...rows[0], account: "Work" }])[1].name,
+    "Claude (Work)",
   );
 
   // One device sends totals. Two send events, to match runs both report.

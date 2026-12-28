@@ -1,7 +1,13 @@
 jest.setTimeout(60000);
 import React from "react";
 import { act, create } from "react-test-renderer";
-import { Appearance, BackHandler, NativeModules, Text } from "react-native";
+import {
+  Appearance,
+  BackHandler,
+  Linking,
+  NativeModules,
+  Text,
+} from "react-native";
 jest.mock("react-native-safe-area-context", () => ({
   SafeAreaProvider: "View",
   SafeAreaView: "View",
@@ -37,6 +43,7 @@ const native = (NativeModules.Quota = {
   cancelDownload: jest.fn(),
 });
 const App = require("./App").default;
+const { refreshClosed } = require("./refresh");
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
 const url = "https://studio.tail123.ts.net",
@@ -63,6 +70,8 @@ beforeEach(() => {
   release = { ok: false, status: 404 };
   requests = [];
   jest.clearAllMocks();
+  view = null;
+  jest.spyOn(Linking, "getInitialURL").mockResolvedValue(null);
   global.fetch = jest.fn(async (address) => {
     if (!address.startsWith(url)) return release;
     const path = address.split("/api/v1/")[1];
@@ -105,7 +114,7 @@ const scan = async (data = code) => {
 };
 const saved = () => JSON.parse(native.save.mock.calls.at(-1)[0]);
 const alarms = () => JSON.parse(native.sync.mock.calls.at(-1)[0]);
-afterEach(() => settle(() => view.unmount()));
+afterEach(() => settle(() => view?.unmount()));
 
 test("sample data: quotas, history, reminders, activity", async () => {
   await open();
@@ -125,7 +134,8 @@ test("sample data: quotas, history, reminders, activity", async () => {
   await tap("Notify me when it resets");
   expect(alarms()).toEqual([]);
   const widget = JSON.parse(native.sync.mock.calls.at(-1)[1]);
-  expect(widget.rows[0].text).toBe("Claude 70% left");
+  expect(widget.rows[0]).toMatchObject({ name: "Claude", percent: "70%" });
+  expect(widget.reminders).toBe(false);
   expect(widget.updated).toBeGreaterThan(0);
 
   // Android's back button leaves the tool, then the app.
@@ -250,6 +260,61 @@ test("appearance is applied, kept and restored", async () => {
   await open({ appearance: "light" });
   expect(set).toHaveBeenLastCalledWith("light");
   set.mockRestore();
+});
+
+test("one switch covers every used limit, with exceptions", async () => {
+  await open({ hosts: [{ url: "sample" }] });
+  await tap("Settings");
+  await tap("Notify me when any quota resets");
+  const titles = () => alarms().map((a) => a.title.split(" (")[0]);
+  expect(titles()).toEqual([
+    "Claude 5-hour",
+    "Claude Weekly",
+    "Codex 5-hour",
+    "Codex Weekly",
+    "Grok Build Weekly",
+  ]);
+  await tap("Quotas");
+  await tap("Grok Build");
+  await tap("Notify me when it resets");
+  expect(titles()).not.toContain("Grok Build Weekly");
+  await tap("Notify me when it resets");
+  expect(titles()).toContain("Grok Build Weekly");
+  await tap("Settings");
+  await tap("Notify me when any quota resets");
+  expect(alarms()).toEqual([]);
+  expect(saved().selected).toEqual({});
+});
+
+test("a tap on the widget opens that tool", async () => {
+  Linking.getInitialURL.mockResolvedValue(
+    "privatequota://tool?key=" +
+      encodeURIComponent(JSON.stringify(["Codex", "sample", "default"])),
+  );
+  await open({ hosts: [{ url: "sample" }] });
+  expect(has("Notify me when it resets")).toBe(true);
+  expect(has("Codex")).toBe(true);
+});
+
+test("quotas refresh while the app is closed", async () => {
+  native.load = async () =>
+    JSON.stringify({ hosts: [{ url, id: "quota.1" }], notifyAll: true });
+  await refreshClosed();
+  expect(requests).toEqual(["snapshot"]);
+  expect(saved().cache[url].snapshot.host).toBe("Studio");
+  expect(alarms()).toHaveLength(5);
+  status = 500;
+  native.load = async () => JSON.stringify(saved());
+  await refreshClosed();
+  const widget = JSON.parse(native.sync.mock.calls.at(-1)[1]);
+  expect(widget.rows[0]).toMatchObject({ percent: "70%", level: "old" });
+  expect(alarms()).toHaveLength(5);
+  // With the app in memory, the app itself refreshes.
+  status = 200;
+  await open({ hosts: [{ url, id: "quota.1" }] });
+  requests = [];
+  await settle(refreshClosed);
+  expect(requests).toEqual(["snapshot"]);
 });
 
 test("a manifest pointing elsewhere is refused", async () => {

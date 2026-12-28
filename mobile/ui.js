@@ -1,5 +1,5 @@
 import React, { createContext, useContext } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { Image, Pressable, Switch, Text, View } from "react-native";
 
 // The same colours as web/style.css.
 export const palettes = {
@@ -130,6 +130,36 @@ export function Link({ label, onPress, hint }) {
     </Pressable>
   );
 }
+export function SwitchRow({ label, value, onChange }) {
+  const c = useTheme();
+  // The whole row is the control, so touches pass through the switch.
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value }}
+      onPress={() => onChange(!value)}
+      style={{ ...row, minHeight: 48, justifyContent: "space-between" }}
+    >
+      <Txt>{label}</Txt>
+      <View
+        pointerEvents="none"
+        importantForAccessibility="no-hide-descendants"
+      >
+        <Switch
+          value={value}
+          trackColor={{ true: c.accent, false: c.line }}
+          thumbColor={value ? c.onAccent : c.sub}
+        />
+      </View>
+    </Pressable>
+  );
+}
+export const Late = ({ onAllow }) => (
+  <View>
+    <Small>Android may deliver these notifications late.</Small>
+    <Link label="Allow exact alarms" onPress={onAllow} />
+  </View>
+);
 // One choice from a few, such as a range or a tool.
 export function Choices({ items, value, onChange }) {
   const c = useTheme();

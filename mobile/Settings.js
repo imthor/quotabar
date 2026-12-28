@@ -4,8 +4,10 @@ import {
   Button,
   Choices,
   Heading,
+  Late,
   Small,
   Subheading,
+  SwitchRow,
   Txt,
   useTheme,
 } from "./ui";
@@ -61,7 +63,16 @@ function Updates({ version, updates }) {
   );
 }
 
-export function Settings({ appearance, onAppearance, version, updates }) {
+export function Settings({
+  appearance,
+  onAppearance,
+  notifyAll,
+  onNotifyAll,
+  late,
+  onAllowExact,
+  version,
+  updates,
+}) {
   return (
     <View style={{ gap: 32 }}>
       <Heading>Settings</Heading>
@@ -76,6 +87,15 @@ export function Settings({ appearance, onAppearance, version, updates }) {
           value={appearance}
           onChange={onAppearance}
         />
+      </View>
+      <View style={{ gap: 4 }}>
+        <Subheading>Notifications</Subheading>
+        <SwitchRow
+          label="Notify me when any quota resets"
+          value={notifyAll}
+          onChange={onNotifyAll}
+        />
+        {notifyAll && late && <Late onAllow={onAllowExact} />}
       </View>
       <Updates version={version} updates={updates} />
     </View>

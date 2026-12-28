@@ -22,21 +22,13 @@ import {
   ADDRESS,
   address,
   get,
-  glance,
   loadRuns,
   loadSeries,
   migrate,
   problem,
 } from "./data";
-import {
-  collect,
-  key,
-  lines,
-  mergeRuns,
-  now,
-  reminder,
-  schedule,
-} from "./model";
+import { collect, key, lines, mergeRuns, now, reminder } from "./model";
+import { ask, forgetToken, publish, setOpen, snapshots } from "./refresh";
 import { Activity } from "./Activity";
 import { Devices } from "./Devices";
 import { Quotas, Tool } from "./Quotas";
@@ -103,53 +95,26 @@ function Dashboard() {
     [runsFailed, setRunsFailed] = useState(false),
     [late, setLate] = useState(false);
   const latest = useRef({ store: null, problems: {}, series: {} }),
-    tokens = useRef({}),
     sources = useRef({}), // Runs per device address, before merging.
     times = useRef({ refresh: 0, runs: 0 }),
     running = useRef(null),
     scroll = useRef(null);
 
   function commit(change) {
-    const next = { ...latest.current.store, ...change },
-      rows = collect(next.hosts, next.cache, latest.current.problems),
-      { reminders, pending } = schedule(next.selected, rows);
-    next.selected = reminders;
+    const next = publish(
+      { ...latest.current.store, ...change },
+      latest.current.problems,
+    );
     latest.current.store = next;
     setStore(next);
-    native.save(JSON.stringify(next));
-    native.sync(
-      JSON.stringify(pending),
-      JSON.stringify({
-        updated: Math.max(
-          0,
-          ...Object.values(next.cache).map((x) => x.snapshot.time || 0),
-        ),
-        rows: glance(rows),
-      }),
-    );
   }
   const updates = useUpdates(native, android.versionCode, (updateMeta) => {
     latest.current.store = { ...latest.current.store, updateMeta };
     native.save(JSON.stringify(latest.current.store));
   });
-  async function ask(h, path) {
-    if (h.id && !tokens.current[h.id])
-      tokens.current[h.id] = await SecureStore.getItemAsync(h.id);
-    return get(h, tokens.current[h.id], path);
-  }
   function refresh() {
     running.current ||= (async () => {
-      const cache = {},
-        failed = {};
-      await Promise.all(
-        latest.current.store.hosts.map(async (h) => {
-          try {
-            cache[h.url] = { snapshot: await ask(h, "snapshot") };
-          } catch (e) {
-            failed[h.url] = problem(e);
-          }
-        }),
-      );
+      const { cache, failed } = await snapshots(latest.current.store.hosts);
       // A device may have been added or removed meanwhile.
       const { store, problems } = latest.current,
         merged = { ...store.cache },
@@ -244,6 +209,7 @@ function Dashboard() {
       latest.current.store = { ...rest, updateMeta };
       if (rest.appearance !== "system") applyAppearance(rest.appearance);
       setStore(latest.current.store);
+      setOpen(refresh);
       wake();
     });
     const active = () => AppState.currentState === "active";
@@ -259,7 +225,23 @@ function Dashboard() {
       clearInterval(clock);
       clearInterval(poll);
       sub.remove();
+      setOpen(null);
     };
+  }, []);
+  // The widget opens the page of the tool that was tapped.
+  useEffect(() => {
+    const show = (url) => {
+      const id = url?.match(/^privatequota:\/\/tool\?key=(.+)$/)?.[1];
+      if (!id) return;
+      try {
+        open("quotas", decodeURIComponent(id));
+      } catch {
+        // Not a link from the widget.
+      }
+    };
+    Linking.getInitialURL().then(show);
+    const sub = Linking.addEventListener("url", (e) => show(e.url));
+    return () => sub.remove();
   }, []);
 
   function open(nextPage, nextTool = "") {
@@ -303,7 +285,6 @@ function Dashboard() {
     } catch {
       return "Can't save the token on this phone";
     }
-    tokens.current[h.id] = token.trim();
     const { sample, ...cache } = latest.current.store.cache,
       hosts = latest.current.store.hosts.filter((x) => x.url !== "sample");
     delete sources.current.sample;
@@ -312,7 +293,7 @@ function Dashboard() {
     commit({
       hosts: [...hosts, h],
       cache: { ...cache, [h.url]: { snapshot } },
-      ...(sample && { runs: null }),
+      ...(sample && { runs: null, selected: {}, muted: {} }),
     });
     open("quotas");
   }
@@ -320,7 +301,7 @@ function Dashboard() {
     const { [h.url]: _, ...cache } = latest.current.store.cache,
       hosts = latest.current.store.hosts.filter((x) => x !== h);
     delete sources.current[h.url];
-    delete tokens.current[h.id];
+    forgetToken(h.id);
     delete latest.current.problems[h.url];
     times.current.runs = 0;
     const keys = new Set(
@@ -340,26 +321,45 @@ function Dashboard() {
     });
     if (h.id) await SecureStore.deleteItemAsync(h.id).catch(() => {});
   }
-  async function notify(r, w, on) {
+  async function allowed() {
+    const needed = Platform.Version >= 33; // Android 13
     if (
-      on &&
-      Platform.Version >= 33 &&
+      !needed ||
       (await PermissionsAndroid.request(
         PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS,
-      )) !== "granted"
+      )) === "granted"
     )
-      return Alert.alert(
-        "Notifications are off",
-        "Allow notifications for QuotaBar in Android settings.",
-        [
-          { text: "Cancel", style: "cancel" },
-          { text: "Open settings", onPress: () => Linking.openSettings() },
-        ],
-      );
-    const selected = { ...latest.current.store.selected };
-    if (on) selected[w.key] = reminder(r, w);
-    else delete selected[w.key];
-    commit({ selected });
+      return true;
+    Alert.alert(
+      "Notifications are off",
+      "Allow notifications for QuotaBar in Android settings.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Open settings", onPress: () => Linking.openSettings() },
+      ],
+    );
+    return false;
+  }
+  async function notify(r, w, on) {
+    if (on && !(await allowed())) return;
+    const selected = { ...latest.current.store.selected },
+      muted = { ...latest.current.store.muted };
+    if (on) {
+      selected[w.key] = reminder(r, w);
+      delete muted[w.key];
+    } else {
+      delete selected[w.key];
+      if (latest.current.store.notifyAll) muted[w.key] = true;
+    }
+    commit({ selected, muted });
+  }
+  async function notifyAll(on) {
+    if (on && !(await allowed())) return;
+    commit({
+      notifyAll: on,
+      muted: {},
+      ...(!on && { selected: {} }),
+    });
   }
   async function pull() {
     setPulling(true);
@@ -443,6 +443,10 @@ function Dashboard() {
                 applyAppearance(appearance);
                 commit({ appearance });
               }}
+              notifyAll={store.notifyAll}
+              onNotifyAll={notifyAll}
+              late={late}
+              onAllowExact={() => native.openAlarmSettings()}
               version={version}
               updates={updates}
             />
@@ -454,7 +458,9 @@ function Dashboard() {
               days={days}
               onDays={setDays}
               series={(w, n) => series[key(w.key, n)]}
-              selected={store.selected}
+              notified={(w) =>
+                store.notifyAll ? !store.muted[w.key] : !!store.selected[w.key]
+              }
               onAlert={notify}
               late={late}
               onAllowExact={() => native.openAlarmSettings()}

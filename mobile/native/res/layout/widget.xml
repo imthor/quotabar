@@ -1,4 +1,6 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@android:id/background" android:theme="@android:style/Theme.DeviceDefault.DayNight" android:orientation="vertical" android:layout_width="match_parent" android:layout_height="match_parent" android:background="?android:attr/colorBackground" android:padding="16dp">
-<TextView android:id="@+id/content" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:text="Open QuotaBar to see your quotas" android:lineSpacingExtra="4dp" android:textSize="14sp" android:textColor="?android:attr/textColorPrimary"/>
-<TextView android:id="@+id/updated" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="12sp" android:textColor="?android:attr/textColorSecondary"/>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@android:id/background" android:theme="@android:style/Theme.DeviceDefault.DayNight" android:orientation="vertical" android:layout_width="match_parent" android:layout_height="match_parent" android:background="?android:attr/colorBackground" android:paddingHorizontal="16dp" android:paddingVertical="10dp">
+<LinearLayout android:id="@+id/rows" android:orientation="vertical" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Open QuotaBar to see your quotas" android:textSize="14sp" android:textColor="?android:attr/textColorPrimary"/>
+</LinearLayout>
+<TextView android:id="@+id/updated" android:visibility="gone" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxLines="1" android:ellipsize="end" android:textSize="12sp"/>
 </LinearLayout>

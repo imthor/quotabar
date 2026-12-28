@@ -196,16 +196,19 @@ function note(r) {
   return age > 660 ? `Updated ${span(age)} ago` : "";
 }
 // Move each reminder to its window's next reset, and list the alarms to set.
-function schedule(selected, rows) {
+// With `muted`, every used window not in it gets a reminder.
+function schedule(selected, rows, muted) {
   const reminders = { ...selected },
     due = [];
   for (const r of rows)
     for (const w of r.windows) {
       const old = selected[w.key];
-      if (!old || w.state === "unknown" || !(w.reset > now())) continue;
-      if (old.time <= now())
+      if (w.state === "unknown" || !(w.reset > now())) continue;
+      if (old && old.time <= now())
         due.push({ ...old, confirmed: w.observed >= old.time && w.left > 0 });
-      reminders[w.key] = reminder(r, w);
+      if (muted ? !muted[w.key] && Math.round(w.left) < 100 : old)
+        reminders[w.key] = reminder(r, w);
+      else delete reminders[w.key];
     }
   return { reminders, pending: [...due, ...Object.values(reminders)] };
 }
