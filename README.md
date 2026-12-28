@@ -6,6 +6,10 @@
 
 See how much quota you have left in Claude Code, Codex, Grok Build and Antigravity, and when it resets. QuotaBar runs on your own computer and shows the result in your terminal, browser, Android phone or iPad.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/screenshots/cli.png" alt="quotabar status in a terminal, showing the quota left and reset times for Claude, Codex and Grok Build" width="700" />
+</p>
+
 ## Installation
 
 ### Prebuilt binary (recommended)
@@ -55,6 +59,14 @@ Other devices connect through [Tailscale](https://tailscale.com/docs/reference/t
 
 - **Android:** install the [Android app](https://imthor.github.io/apps/quotabar/) (or build from [mobile/README.md](mobile/README.md)), run `quotabar pair` on your computer, then scan the code from **Devices**. If another app already uses your computer's Tailscale address, QuotaBar adds a port to its own, such as `:8787`.
 - **iPad:** open your computer's Tailscale HTTPS address in Safari, then choose **Share → Add to Home Screen**. For reset notifications, build the app in `ios` with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and add `"null"` to `origins` in the config. That lets other local pages ask for access too, so keep your tokens private.
+
+The Android app shows your quotas and activity, and has a home screen widget:
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/screenshots/app-quotas.png" alt="Quotas page of the Android app" width="250" />
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/screenshots/app-activity.png" alt="Activity page of the Android app" width="250" />
+  <img src="https://raw.githubusercontent.com/imthor/quotabar/main/screenshots/widget.png" alt="QuotaBar widget on an Android home screen" width="250" />
+</p>
 
 ## Several computers
 
