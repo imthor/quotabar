@@ -454,6 +454,7 @@ fn print_help() {
 Usage:
   quotabar                             Start the collector server
   quotabar status [--live] [--json]    Print current quota status in the terminal
+  quotabar token [client-index]        Print a configured bearer token (default #0)
   quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
@@ -523,11 +524,22 @@ fn main() {
     }
     if !pair_after_setup {
         if let Some(cmd) = args.first() {
-            if !matches!(cmd.as_str(), "demo" | "pair" | "record" | "status") {
+            if !matches!(
+                cmd.as_str(),
+                "demo" | "pair" | "record" | "status" | "token"
+            ) {
                 eprintln!("Unknown command: {cmd}. Run `quotabar --help` for usage.");
                 std::process::exit(2);
             }
         }
+    }
+    if args.first().is_some_and(|s| s == "token")
+        && args
+            .get(1)
+            .is_some_and(|s| matches!(s.as_str(), "-h" | "--help"))
+    {
+        println!("Usage: quotabar token [client-index]\n\nPrint a configured bearer token (default client #0) for the local web dashboard or API.");
+        return;
     }
     let mut status_json = false;
     let mut status_live = false;
@@ -601,6 +613,30 @@ fn main() {
                 .collect(),
         }
     };
+    if args.first().is_some_and(|s| s == "token") {
+        if args.len() > 2 {
+            eprintln!("Usage: quotabar token [client-index]");
+            std::process::exit(2);
+        }
+        let idx: usize = args
+            .get(1)
+            .map(|s| {
+                s.parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid client-index: {s}");
+                    std::process::exit(2);
+                })
+            })
+            .unwrap_or(0);
+        let Some(token) = cfg.clients.get(idx) else {
+            eprintln!(
+                "Client index {idx} out of range ({} client token(s) configured).",
+                cfg.clients.len()
+            );
+            std::process::exit(2);
+        };
+        println!("{token}");
+        return;
+    }
     if pair_after_setup || args.first().is_some_and(|s| s == "pair") {
         let (explicit_url, index): (Option<String>, usize) = if pair_after_setup {
             (None, 0)

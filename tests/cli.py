@@ -144,7 +144,7 @@ else:
     cfg_path=data_dir/'config.json'
 
     # 0. Strict CLI arg validation: --help is side-effect-free; unknown flags/subcommands fail.
-    for sub in ['setup','uninstall','pair','status']:
+    for sub in ['setup','uninstall','pair','status','token']:
         h=subprocess.run([binary,sub,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
         assert f'Usage: quotabar {sub}' in h.stdout
     assert not data_dir.exists()
@@ -171,6 +171,13 @@ else:
     setup_res=subprocess.run([binary,'setup','--yes'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Using existing config:' in setup_res.stdout
     assert 'http://127.0.0.1:9191/' in setup_res.stdout
+    assert f"Local token (client #0): {cfg['clients'][0]}" in setup_res.stdout
+    assert 'open Devices -> leave URL blank' in setup_res.stdout
+    tok0=subprocess.run([binary,'token'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert tok0.stdout.strip()==cfg['clients'][0]
+    tok1=subprocess.run([binary,'token','1'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert tok1.stdout.strip()==cfg['clients'][1]
+    assert subprocess.run([binary,'token','99'],cwd=empty_cwd,env=env,text=True,capture_output=True).returncode!=0
     assert json.loads(cfg_path.read_text())['clients']==cfg['clients']
     if sys.platform=='darwin':
         plist=fake_home/'Library'/'LaunchAgents'/'app.privatequota.plist'

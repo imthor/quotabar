@@ -745,6 +745,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
     let config_path = data_dir.join("config.json");
     let port: u16;
     let mut accounts: BTreeMap<String, String>;
+    let first_token: Option<String>;
 
     if config_path.is_file() {
         let raw = fs::read_to_string(&config_path)
@@ -753,6 +754,11 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
             .map_err(|e| format!("Existing {} is invalid JSON: {e}", config_path.display()))?;
         port = parse_port(&val)
             .ok_or_else(|| format!("Existing {} has an invalid port", config_path.display()))?;
+        first_token = val["clients"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
         accounts = val["accounts"]
             .as_object()
             .map(|m| {
@@ -836,6 +842,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
         };
 
         let clients = vec![random_token()?, random_token()?];
+        first_token = clients.first().cloned();
         let cfg = json!({
             "host": host,
             "port": port,
@@ -908,6 +915,12 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
         );
 
     println!("Dashboard: http://127.0.0.1:{port}/");
+    if let Some(tok) = first_token {
+        println!("Local token (client #0): {tok}");
+        println!(
+            "  In the browser: open Devices -> leave URL blank -> paste this token (or run `quotabar token`)."
+        );
+    }
     println!("Check status anytime: `quotabar status` (or `quotabar status --live`).");
     if !pair_now {
         println!(
