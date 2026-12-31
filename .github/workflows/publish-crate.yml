@@ -1,0 +1,70 @@
+name: Publish crate to crates.io
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and package version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "quotabar") | .version')
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Test and verify package
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable test --locked
+          cargo +stable package --locked
+
+  publish:
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare stable Rust
+        run: rustup update stable --no-self-update
+      - name: Check whether this version is already published
+        id: registry
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "quotabar") | .version')
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          status=$(curl --silent --show-error --retry 3 --user-agent "QuotaBar release workflow (https://github.com/imthor/quotabar)" --output /dev/null --write-out '%{http_code}' "https://crates.io/api/v1/crates/quotabar/$version")
+          case "$status" in
+            200) echo 'published=true' >> "$GITHUB_OUTPUT" ;;
+            404) echo 'published=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected crates.io status $status" >&2; exit 1 ;;
+          esac
+      - name: Authenticate via trusted publishing
+        if: steps.registry.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish to crates.io
+        if: steps.registry.outputs.published == 'false'
+        run: cargo +stable publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
