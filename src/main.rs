@@ -524,6 +524,102 @@ fn grok_hook(directory: &std::path::Path) -> Option<()> {
     let conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
     record_run(&conn, "Grok Build", alias, now(), &id, &model)
 }
+// Deserialize only the event, opaque conversation IDs, step counters, end state and model from
+// Antigravity hooks, never the prompt or paths they also carry.
+//
+// Antigravity has no turn ID, and one prompt can end in several Stop events: another hook may keep
+// the agent going, or a background task may wake it later. So the start of each agent loop picks a
+// random run ID, kept per conversation in `antigravity_turns`, and every Stop records that ID.
+fn antigravity_hook(directory: &std::path::Path) -> Option<()> {
+    use std::io::Read;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Hook {
+        hook_event_name: String,
+        conversation_id: String,
+        #[serde(default)]
+        root_conversation_id: String,
+        #[serde(default)]
+        model_name: Value,
+        #[serde(default)]
+        invocation_num: i64,
+        #[serde(default)]
+        initial_num_steps: i64,
+        #[serde(default)]
+        fully_idle: bool,
+        #[serde(default)]
+        termination_reason: String,
+    }
+    let hook: Hook = serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
+    let start = match hook.hook_event_name.as_str() {
+        "PreInvocation" => true,
+        "Stop" => false,
+        _ => return None,
+    };
+    let conversation = normalize_hex_id(&hook.conversation_id)?;
+    // A subagent is part of its parent's run.
+    if !hook.root_conversation_id.is_empty() && hook.root_conversation_id != hook.conversation_id {
+        return None;
+    }
+    let cfg: Config =
+        serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
+    let alias = cfg.accounts.get("Antigravity")?;
+    let mut conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .ok()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS antigravity_turns(conversation TEXT PRIMARY KEY,id TEXT,step INTEGER,state TEXT,t INTEGER)",
+    )
+    .ok()?;
+    let t = now();
+    let turn: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT id,step,state FROM antigravity_turns WHERE conversation=?",
+            [&conversation],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()?;
+    let step = if start {
+        hook.initial_num_steps
+    } else {
+        turn.as_ref().map_or(0, |(_, step, _)| *step)
+    };
+    let same_turn = |last: i64, state: &str| {
+        !start
+            || hook.invocation_num != 0
+            // The same event again, as when the hook is installed twice.
+            || (state == "running" && step == last)
+            // Background work woke the agent. The last model call added one step, and a new
+            // prompt would have added another.
+            || (state == "waiting" && step == last + 1)
+    };
+    let id = match turn {
+        Some((id, last, state)) if same_turn(last, &state) => id,
+        _ => setup::random_token().ok()?[..32].to_string(),
+    };
+    let state = match (start, hook.fully_idle) {
+        (true, _) => "running",
+        (false, true) => "done",
+        (false, false) => "waiting",
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO antigravity_turns VALUES(?,?,?,?,?)",
+        params![conversation, id, step, state, t],
+    )
+    .ok()?;
+    if start {
+        tx.execute("DELETE FROM antigravity_turns WHERE t<?", [t - 30 * 86400])
+            .ok()?;
+    } else if !matches!(hook.termination_reason.as_str(), "ERROR" | "USER_CANCELED") {
+        let model = extract_model(&hook.model_name);
+        // "auto" is a setting, not the model that ran.
+        let model = if model == "auto" { "" } else { &model };
+        record_run(&tx, "Antigravity", alias, t, &id, model)?;
+    }
+    tx.commit().ok()
+}
 // Deserialize only rate_limits, optional model, and the opaque prompt ID from Claude Code JSON.
 // The status line redraws many times per prompt, so the prompt ID makes each prompt one run.
 fn claude_status(directory: &std::path::Path) -> Option<String> {
@@ -1030,7 +1126,7 @@ Usage:
   quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
-  quotabar hook <claude|codex|grok> [dir] Provider hook handler (reads JSON on stdin)
+  quotabar hook <claude|codex|grok|antigravity> [dir] Provider hook handler (reads JSON on stdin)
   quotabar record <provider> <hex-id> [model] Record a completed run event
   quotabar -v, --version               Print CLI version",
         env!("CARGO_PKG_VERSION")
@@ -1101,13 +1197,21 @@ fn main() {
                 let _ = grok_hook(&dir);
                 println!("{{}}");
             }
+            Some("antigravity") => {
+                let dir = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(setup::resolve_data_dir);
+                let _ = antigravity_hook(&dir);
+                println!("{{}}");
+            }
             Some("-h" | "--help") | None => {
                 println!(
-                    "Usage: quotabar hook <claude|codex|grok> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude  Claude Code statusLine hook (records 5h/7d rate limits & model)\n  codex   Codex Stop hook (records completed run events & optional model)\n  grok    Grok Build Stop/SessionEnd hook (records completed run events & model)"
+                    "Usage: quotabar hook <claude|codex|grok|antigravity> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude  Claude Code statusLine hook (records 5h/7d rate limits & model)\n  codex   Codex Stop hook (records completed run events & optional model)\n  grok    Grok Build Stop/SessionEnd hook (records completed run events & model)\n  antigravity  Antigravity PreInvocation/Stop hook (records completed run events & model)"
                 );
             }
             Some(other) => {
-                eprintln!("Unknown hook target: {other} (expected `claude`, `codex`, or `grok`)");
+                eprintln!("Unknown hook target: {other} (expected `claude`, `codex`, `grok`, or `antigravity`)");
                 std::process::exit(2);
             }
         }

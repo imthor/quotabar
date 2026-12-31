@@ -52,7 +52,7 @@ fn is_quotabar_config(path: &Path) -> bool {
     fs::read(path).is_ok_and(|raw| serde_json::from_slice::<crate::Config>(&raw).is_ok())
 }
 
-fn random_token() -> Result<String, String> {
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("Failed to generate random token: {e}"))?;
     let mut out = String::with_capacity(64);
@@ -444,6 +444,8 @@ pub fn remove_claude_status_line(settings_path: &Path) -> bool {
 
 const CODEX_HOOK: &[&str] = &["hook codex", "codex-stop"];
 const GROK_HOOK: &[&str] = &["hook grok"];
+const ANTIGRAVITY_HOOK: &[&str] = &["hook antigravity"];
+const ANTIGRAVITY_EVENTS: [&str; 2] = ["PreInvocation", "Stop"];
 
 fn is_quotabar_hook(item: &Value, markers: &[&str]) -> bool {
     item["command"]
@@ -540,6 +542,105 @@ pub fn remove_stop_hook(hooks_path: &Path, markers: &[&str]) -> bool {
     }
     serde_json::to_string_pretty(&root)
         .is_ok_and(|pretty| replace_file(hooks_path, &(pretty + "\n"), false).is_ok())
+}
+
+fn antigravity_hooks_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join("config").join("hooks.json")
+}
+
+/// Antigravity's hooks.json maps a hook name to its events, each a flat list of handlers.
+pub fn configure_antigravity_hook(hooks_path: &Path, command: &str) -> Result<String, String> {
+    let mut root: Value = if hooks_path.is_file() {
+        let raw = fs::read_to_string(hooks_path)
+            .map_err(|e| format!("Failed to read {}: {e}", hooks_path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not valid JSON: {e}", hooks_path.display()))?
+    } else {
+        json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a JSON object", hooks_path.display()))?;
+    let missing: Vec<&str> = ANTIGRAVITY_EVENTS
+        .into_iter()
+        .filter(|event| {
+            !obj.values()
+                .filter_map(|hook| hook.get(event)?.as_array())
+                .flatten()
+                .any(|item| is_quotabar_hook(item, ANTIGRAVITY_HOOK))
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok("already configured".into());
+    }
+    let ours = obj
+        .entry("quotabar")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| {
+            format!(
+                "`quotabar` in {} must be a JSON object",
+                hooks_path.display()
+            )
+        })?;
+    for event in missing {
+        ours.entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| {
+                format!(
+                    "`quotabar.{event}` in {} must be an array",
+                    hooks_path.display()
+                )
+            })?
+            .push(json!({ "type": "command", "command": command, "timeout": 5 }));
+    }
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize {}: {e}", hooks_path.display()))?;
+    replace_file(hooks_path, &(pretty + "\n"), false)?;
+    Ok(format!("configured in {}", hooks_path.display()))
+}
+
+/// Remove only QuotaBar's own Antigravity handlers, dropping containers this leaves empty.
+pub fn remove_antigravity_hook(hooks_path: &Path) -> bool {
+    let Some(mut root) = fs::read_to_string(hooks_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    obj.retain(|_, hook| {
+        let Some(events) = hook.as_object_mut() else {
+            return true;
+        };
+        let mut changed = false;
+        for event in ANTIGRAVITY_EVENTS {
+            let Some(items) = events.get_mut(event).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = items.len();
+            items.retain(|item| !is_quotabar_hook(item, ANTIGRAVITY_HOOK));
+            if items.len() != before {
+                changed = true;
+                if items.is_empty() {
+                    events.shift_remove(event);
+                }
+            }
+        }
+        removed |= changed;
+        !(changed && events.keys().all(|k| k == "enabled"))
+    });
+    removed
+        && serde_json::to_string_pretty(&root)
+            .is_ok_and(|pretty| replace_file(hooks_path, &(pretty + "\n"), false).is_ok())
 }
 
 #[cfg(target_os = "macos")]
@@ -776,7 +877,7 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
             "-y" | "--yes" => assume_yes = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: quotabar setup [--yes] [--no-service]\n\nInteractive setup wizard: creates config, configures provider hooks (Claude Code statusLine, optional Codex Stop), installs the background service, and optionally pairs over Tailscale.\n  -y, --yes       Accept defaults without prompting\n  --no-service    Skip installing the background service"
+                    "Usage: quotabar setup [--yes] [--no-service]\n\nInteractive setup wizard: creates config, configures provider hooks (Claude Code statusLine, optional Codex, Grok Build and Antigravity run hooks), installs the background service, and optionally pairs over Tailscale.\n  -y, --yes       Accept defaults without prompting\n  --no-service    Skip installing the background service"
                 );
                 return Ok(SetupResult { pair_now: false });
             }
@@ -982,6 +1083,27 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
                 }
             }
         }
+
+        if interactive && accounts.contains_key("Antigravity") {
+            let hooks_path = antigravity_hooks_path(&home);
+            if prompt_yes_no(
+                &format!(
+                    "Configure Antigravity hook to record runs in {}?",
+                    hooks_path.display()
+                ),
+                false,
+            ) {
+                let cmd = format!(
+                    "\"{}\" hook antigravity \"{}\"",
+                    exe.display(),
+                    data_dir.display()
+                );
+                match configure_antigravity_hook(&hooks_path, &cmd) {
+                    Ok(msg) => println!("Antigravity hook: {msg}"),
+                    Err(err) => eprintln!("Warning: could not configure Antigravity hook: {err}"),
+                }
+            }
+        }
     }
 
     if !no_service {
@@ -1066,6 +1188,10 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
             if remove_stop_hook(&path, markers) {
                 println!("Removed {name} hook from {}", path.display());
             }
+        }
+        let path = antigravity_hooks_path(&home);
+        if remove_antigravity_hook(&path) {
+            println!("Removed Antigravity hook from {}", path.display());
         }
     }
 
@@ -1479,6 +1605,46 @@ mod tests {
         configure_stop_hook(&grok, "quotabar hook grok", GROK_HOOK).unwrap();
         assert!(remove_stop_hook(&grok, GROK_HOOK));
         assert!(!grok.exists());
+
+        // Antigravity names each hook and lists its handlers directly under the event.
+        let agy = dir.join("agy.json");
+        let cmd = "\"/usr/local/bin/quotabar\" hook antigravity \"/d\"";
+        let own = json!({"type":"command","command":cmd,"timeout":5});
+        let read =
+            || -> Value { serde_json::from_str(&fs::read_to_string(&agy).unwrap()).unwrap() };
+        for (before, installed, removed) in [
+            // The user's handlers survive, even under our name.
+            (
+                json!({"quotabar":{"Stop":[{"command":"mine"}]},"other":{"Stop":"odd"},"odd":1}),
+                json!({"quotabar":{"Stop":[{"command":"mine"},own],"PreInvocation":[own]},"other":{"Stop":"odd"},"odd":1}),
+                json!({"quotabar":{"Stop":[{"command":"mine"}]},"other":{"Stop":"odd"},"odd":1}),
+            ),
+            // A half-installed hook is completed, and one the user turned off stays off.
+            (
+                json!({"quotabar":{"enabled":false,"Stop":[own]}}),
+                json!({"quotabar":{"enabled":false,"Stop":[own],"PreInvocation":[own]}}),
+                json!({}),
+            ),
+        ] {
+            fs::write(&agy, before.to_string()).unwrap();
+            assert!(configure_antigravity_hook(&agy, cmd)
+                .unwrap()
+                .contains("configured in"));
+            assert_eq!(read(), installed);
+            assert_eq!(
+                configure_antigravity_hook(&agy, cmd).unwrap(),
+                "already configured"
+            );
+            assert!(remove_antigravity_hook(&agy));
+            assert!(!remove_antigravity_hook(&agy));
+            assert_eq!(read(), removed);
+        }
+        for bad in ["", "[]", r#"{"quotabar":1}"#, r#"{"quotabar":{"Stop":{}}}"#] {
+            fs::write(&agy, bad).unwrap();
+            assert!(configure_antigravity_hook(&agy, cmd).is_err());
+            assert!(!remove_antigravity_hook(&agy));
+            assert_eq!(fs::read_to_string(&agy).unwrap(), bad);
+        }
 
         // Edits keep key order, permissions and symlinks, and leave no temporary files.
         let real = dir.join("real.json");

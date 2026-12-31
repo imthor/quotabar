@@ -1,5 +1,5 @@
 """Exercise real child-process protocol with only fixture executables on PATH."""
-import json, tempfile, subprocess, socket, sys, time, os
+import json, re, tempfile, subprocess, socket, sys, time, os
 from pathlib import Path
 from urllib.request import Request,urlopen
 binary=Path('target/debug/quotabar').resolve()
@@ -76,6 +76,80 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
             ('Claude','work','c'*32,'Opus'),
             ('Grok Build','work','d'*32,'grok-4'),
         }
+    # Antigravity sends no turn ID. These event sequences were captured from agy 1.6.6.
+    def agy(event,conv='1',step=None,call=0,model='gemini-pro',raw=None,**extra):
+        body=dict(hookEventName=event,conversationId=conv*32,rootConversationId=conv*32,modelName=model,
+            lastUserInput='discard_this_fixture',transcriptPath='discard_this_fixture',cwd='discard_this_fixture')
+        if event=='PreInvocation':body.update(invocationNum=call,initialNumSteps=step)
+        if event=='Stop':body.update(executionNum=0,continuationActive=False,fullyIdle=True,terminationReason='NO_TOOL_CALL',error='')
+        body.update(extra)
+        res=subprocess.run([binary,'hook','antigravity',root],input=json.dumps(body) if raw is None else raw,text=True,capture_output=True,check=True)
+        assert json.loads(res.stdout)=={} and res.stderr=='',res
+    def agy_runs():
+        with sqlite3.connect(root/'quota.db') as db:
+            return [m for (m,) in db.execute("SELECT model FROM events WHERE p='Antigravity' AND a='home' ORDER BY rowid")]
+    def adds(*models):
+        global seen
+        seen+=models
+        assert agy_runs()==seen,(agy_runs(),seen)
+    seen=[]
+    # Two prompts in one conversation are two runs, however many model calls or repeated hooks each has.
+    for _ in range(2):agy('PreInvocation',step=1)
+    agy('PreInvocation',step=3,call=1)
+    for _ in range(2):agy('Stop')
+    adds('gemini-pro')
+    agy('PreInvocation',step=5);agy('Stop');adds('gemini-pro')
+    # A finished background task resumes the same run; a new prompt starts another.
+    agy('PreInvocation','2',1);agy('PreInvocation','2',3,1);agy('Stop','2',fullyIdle=False);adds('gemini-pro')
+    agy('PreInvocation','2',4);agy('Stop','2',fullyIdle=False);adds()
+    agy('PreInvocation','2',6);agy('Stop','2',fullyIdle=False);adds('gemini-pro')
+    # Another hook can keep the agent going, before or after ours sees the first Stop.
+    agy('PreInvocation','3',1);agy('PreInvocation','3',3,1);agy('Stop','3',executionNum=1,continuationActive=True);adds('gemini-pro')
+    agy('PreInvocation','4',1);agy('Stop','4');agy('PreInvocation','4',3,1);agy('Stop','4',executionNum=1,continuationActive=True);adds('gemini-pro')
+    # Rewinding to an earlier step and asking again is a new run.
+    agy('PreInvocation','4',1);agy('Stop','4');adds('gemini-pro')
+    # Subagents belong to their parent's run. Failed and canceled runs did not complete.
+    agy('PreInvocation','5',0,rootConversationId='4'*32);agy('Stop','5',rootConversationId='4'*32);adds()
+    for reason in ['ERROR','USER_CANCELED']:
+        agy('PreInvocation','6',1);agy('Stop','6',terminationReason=reason);adds()
+    agy('PreInvocation','6',2);agy('Stop','6');adds('gemini-pro')
+    # Unknown models still count, without a made-up name. A Stop with no start seen counts once.
+    for i,model in enumerate(['',None,'auto',dict(x=1)]):
+        agy('PreInvocation','7',1+9*i,model=model);agy('Stop','7',model=model);adds('')
+    for _ in range(2):agy('Stop','8',model='new-model')
+    adds('new-model')
+    # Malformed or irrelevant input is ignored.
+    for raw in ['','{','[]','null','{}','\x00','{"hookEventName":"Stop"}']:agy('Stop',raw=raw)
+    agy('Stop',conversationId='nope',rootConversationId='nope')
+    agy('Stop',conversationId=5)
+    agy('PreInvocation','9','x');agy('SessionStart','9');agy('PostInvocation','9')
+    adds()
+    with sqlite3.connect(root/'quota.db') as db:
+        assert db.execute("SELECT COUNT(*) FROM events WHERE length(id)!=32").fetchone()==(0,)
+        assert db.execute("SELECT COUNT(*) FROM samples WHERE p='Antigravity'").fetchone()[0]>=1
+    # A missing config, account or database never disturbs the agent.
+    with tempfile.TemporaryDirectory() as empty:
+        for cfg_text in [None,'{',json.dumps(dict(port=port,host='Lab',clients=['x'*48],accounts={'Codex':'work'}))]:
+            if cfg_text:(Path(empty)/'config.json').write_text(cfg_text)
+            res=subprocess.run([binary,'hook','antigravity',empty],input=json.dumps(dict(hookEventName='Stop',conversationId='1'*32)),text=True,capture_output=True,check=True)
+            assert json.loads(res.stdout)=={} and res.stderr==''
+            assert not (Path(empty)/'quota.db').exists()
+    # The dashboard's data shows them.
+    p=subprocess.Popen([binary],cwd=root,env={**os.environ,'PATH':directory})
+    try:
+        for _ in range(80):
+            time.sleep(.05)
+            try:
+                runs=json.load(urlopen(Request(f'http://127.0.0.1:{port}/api/v1/runs',headers={'Authorization':'Bearer '+'x'*48}),timeout=2))['data']
+                break
+            except OSError:pass
+    finally:
+        p.terminate()
+        p.wait()
+    counts={}
+    for r in runs:
+        if r['provider']=='Antigravity':counts[r['model']]=sum(r['runs'][1::2])
+    assert counts=={m:seen.count(m) for m in set(seen)},counts
     for path in root.glob('quota.db*'):
         assert b'discard_this_fixture' not in path.read_bytes()
     pair=subprocess.run([binary,'pair','https://lab.tail123.ts.net'],cwd=root,text=True,capture_output=True,check=True)
@@ -84,7 +158,7 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
     assert 'x'*48 not in pair.stdout
     # Exercise quotabar status (human-readable, --json, and --live).
     st_text=subprocess.run([binary,'status'],cwd=root,text=True,capture_output=True,check=True)
-    for text in ['Codex','Claude','Grok Build','━','Models used in the last 30 days','Opus','gpt-5-codex','grok-4']:
+    for text in ['Codex','Claude','Grok Build','━','Models used in the last 30 days','Opus','gpt-5-codex','grok-4','gemini-pro']:
         assert text in st_text.stdout,(text,st_text.stdout)
     assert '\x1b' not in st_text.stdout
     st_json=json.loads(subprocess.run([binary,'status','--json'],cwd=root,text=True,capture_output=True,check=True).stdout)
@@ -285,7 +359,53 @@ else:
     with sqlite3.connect(data_dir/'quota.db') as db:
         assert db.execute('SELECT COUNT(*) FROM events WHERE id=?',('3'*32,)).fetchone()==(1,)
 
-    # Uninstall must take its Codex and Grok hooks along, and nothing else.
+    # 8c. Interactive setup adds the Antigravity hook once, keeps other hooks, and repairs a partial one.
+    agy_hooks=fake_home/'.gemini'/'config'/'hooks.json'
+    agy_hooks.parent.mkdir(parents=True)
+    mine={'lint':{'PostToolUse':[{'matcher':'*','hooks':[{'command':'mine'}]}]},'done':{'enabled':False,'Stop':[{'command':'mine'}]}}
+    agy_hooks.write_text(json.dumps(mine))
+    def interactive_setup():
+        import pty,select
+        pid,fd=pty.fork()
+        if pid==0:
+            os.chdir(empty_cwd)
+            os.execve(binary,[str(binary),'setup','--no-service'],env)
+        out=''
+        answered=0
+        deadline=time.time()+20
+        while time.time()<deadline:
+            if not select.select([fd],[],[],1)[0]:continue
+            try:chunk=os.read(fd,4096)
+            except OSError:break
+            if not chunk:break
+            out+=chunk.decode(errors='replace')
+            questions=re.findall(r'[^\n]*\? \[[yYnN]/[yYnN]\]:? ?',out)
+            for q in questions[answered:]:os.write(fd,b'y\n' if 'Antigravity' in q else b'n\n')
+            answered=len(questions)
+        os.close(fd)
+        assert os.waitpid(pid,0)[1]==0,out
+        return out
+    assert 'Antigravity hook: configured in' in interactive_setup()
+    installed=json.loads(agy_hooks.read_text())
+    ours=installed.pop('quotabar')
+    assert installed==mine and set(ours)=={'PreInvocation','Stop'}
+    for handlers in ours.values():
+        assert len(handlers)==1 and handlers[0]['command'].endswith(f'hook antigravity "{data_dir}"')
+    before=agy_hooks.read_bytes()
+    assert 'Antigravity hook: already configured' in interactive_setup()
+    assert agy_hooks.read_bytes()==before
+    # Run the installed command the way agy does.
+    for body in [dict(hookEventName='PreInvocation',invocationNum=0,initialNumSteps=1),dict(hookEventName='Stop',fullyIdle=True,terminationReason='NO_TOOL_CALL')]:
+        ran=subprocess.run(['/bin/sh','-c',ours[body['hookEventName']][0]['command']],cwd=agy_hooks.parent,env=env,input=json.dumps(dict(body,conversationId='4'*32,modelName='gemini-pro')),text=True,capture_output=True,check=True)
+        assert json.loads(ran.stdout)=={}
+    with sqlite3.connect(data_dir/'quota.db') as db:
+        assert db.execute("SELECT model FROM events WHERE p='Antigravity'").fetchall()==[('gemini-pro',)]
+    agy_hooks.write_text('{broken')
+    assert 'could not configure Antigravity hook' in interactive_setup()
+    assert agy_hooks.read_text()=='{broken'
+    agy_hooks.write_bytes(before)
+
+    # Uninstall must take its own hooks along, and nothing else.
     codex_hooks=fake_home/'.codex'/'hooks.json'
     grok_hooks=fake_home/'.grok'/'hooks'/'quotabar.json'
     entry=lambda c:dict(hooks=[dict(type='command',command=c)])
@@ -298,6 +418,9 @@ else:
     assert 'Data preserved at' in uninst.stdout
     assert json.loads(codex_hooks.read_text())==dict(hooks=dict(Stop=[entry('mine')]))
     assert not grok_hooks.exists()
+    assert 'Removed Antigravity hook from' in uninst.stdout
+    assert json.loads(agy_hooks.read_text())==mine
+    after=agy_hooks.read_bytes()
     assert cfg_path.is_file()
     assert routes()==other
     assert 'tailscale serve --https=9191 --set-path=/ off' in log_file.read_text()
@@ -312,6 +435,7 @@ else:
     purge=subprocess.run([binary,'uninstall','--purge'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Removed data directory:' in purge.stdout
     assert not data_dir.exists()
+    assert 'Antigravity hook' not in purge.stdout and agy_hooks.read_bytes()==after
 
     # 10b. quotabar setup --yes auto-configures Claude Code statusLine when claude is on PATH,
     # and quotabar uninstall removes it while preserving other settings.json keys.

@@ -105,7 +105,7 @@ QuotaBar never reads your passwords, login tokens, prompts or transcripts.
 
 Tools other than Claude Code are checked every 5 minutes. Quota history is kept for 30 days and runs for a year.
 
-Runs are counted by hooks in Claude Code, Codex and Grok Build, which `quotabar setup` can add. To record a run from your own script, use `quotabar record Codex "$(openssl rand -hex 16)"`.
+Runs are counted by hooks in Claude Code, Codex, Grok Build and Antigravity, which `quotabar setup` can add. An Antigravity run is one completed prompt, including its subagents and background tasks. To record a run from your own script, use `quotabar record Codex "$(openssl rand -hex 16)"`.
 
 ## Security
 
