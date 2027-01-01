@@ -105,7 +105,7 @@ QuotaBar never reads your passwords, login tokens, prompts or transcripts.
 
 Tools other than Claude Code are checked every 5 minutes. Quota history is kept for 30 days and runs for a year.
 
-Runs are counted by hooks in Claude Code, Codex, Grok Build and Antigravity, which `quotabar setup` can add. An Antigravity run is one completed prompt, including its subagents and background tasks. To record a run from your own script, use `quotabar record Codex "$(openssl rand -hex 16)"`.
+Runs are counted by hooks in Claude Code, Codex, Grok Build and Antigravity, which `quotabar setup` can add. An Antigravity run is one completed prompt, including its subagents and background tasks. For Grok Build, `quotabar setup` can install a `Stop` hook in `~/.grok/hooks/quotabar.json` (which counts completed `end_turn` prompts) and an optional `[ui.status_line]` command (`quotabar hook grok-status`) in `~/.grok/config.toml` to record the model for interactive TUI turns. Note that `[ui.status_line]` replaces Grok's built-in status row (QuotaBar prints the active model and latest quota summary instead), and `quotabar setup` leaves any existing custom `[ui.status_line]` untouched; headless `grok -p` turns, non-UUID/remote-turn IDs, and turns shorter than Grok's 300 ms status debounce may record without a model (or, for non-UUID IDs, not be counted). To record a run from your own script, use `quotabar record Codex "$(openssl rand -hex 16)"`.
 
 ## Security
 

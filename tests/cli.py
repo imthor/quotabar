@@ -1,5 +1,5 @@
 """Exercise real child-process protocol with only fixture executables on PATH."""
-import json, re, tempfile, subprocess, socket, sys, time, os
+import json, re, sqlite3, tempfile, subprocess, socket, sys, time, os
 from pathlib import Path
 from urllib.request import Request,urlopen
 binary=Path('target/debug/quotabar').resolve()
@@ -45,9 +45,120 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
     ))
     claude_res=subprocess.run([binary,'hook','claude',root],input=claude_payload,text=True,capture_output=True,check=True)
     assert claude_res.stdout.strip()=='5h 76% · 7d 70%' and claude_res.stderr==''
-    grok_payload=json.dumps(dict(hook_event_name='Stop',turn_id='d'*32,model='grok-4'))
-    grok_res=subprocess.run([binary,'hook','grok',root],input=grok_payload,text=True,capture_output=True,check=True)
-    assert json.loads(grok_res.stdout)=={} and grok_res.stderr==''
+    # Grok Build 1.0.122 hook + status-line integration:
+    # - Stop(end_turn) with camelCase promptId, no session_id fallback, teardown/cancel/failure ignored
+    # - Pending status-line model joined on completed Stop, late backfill without clearing known model
+    def grok_evt(body, subcmd='grok'):
+        raw = body if isinstance(body, str) else json.dumps(body)
+        res = subprocess.run([binary, 'hook', subcmd, root], input=raw, text=True, capture_output=True, check=True)
+        if subcmd == 'grok':
+            assert json.loads(res.stdout) == {} and res.stderr == '', res
+        else:
+            assert res.stderr == '' and not res.stdout.strip().startswith('{'), res
+            assert 'discard_this_fixture' not in res.stdout, res
+        return res.stdout.strip()
+    def grok_rows():
+        with sqlite3.connect(root / 'quota.db') as db:
+            return db.execute("SELECT id, model FROM events WHERE p='Grok Build' AND a='work' ORDER BY rowid").fetchall()
+    sess_id = '01a2ce66-05df-78a2-9303-98356e9d1494'
+    t1 = 'f3d47e52-d965-46e7-aa4f-4eae7d9957e1'
+    t2 = '9f347e65-1b2b-4a3d-8737-a53c97ff0ee5'
+    t3 = 'b9b1dca2-c432-4c9e-92a4-4f1fa724f1bd'
+    t4 = '11111111-2222-3333-4444-555555555555'
+    t_legacy = 'd' * 32
+    common_grok = dict(
+        sessionId=sess_id, session_id=sess_id,
+        cwd='discard_this_fixture', workspaceRoot='discard_this_fixture',
+        transcriptPath='discard_this_fixture', transcript_path='discard_this_fixture',
+        lastAssistantMessage='discard_this_fixture', last_assistant_message='discard_this_fixture',
+    )
+    # Legacy turn_id without reason still records.
+    grok_evt(dict(hook_event_name='Stop', turn_id=t_legacy, model='grok-4'))
+    # Turn 1: real Grok 1.0.122 Stop(end_turn) with promptId and no model, plus duplicate Stop & teardown pair.
+    grok_evt(dict(hook_event_name='SessionStart', hookEventName='session_start', source='new', **common_grok))
+    grok_evt(dict(hook_event_name='UserPromptSubmit', hookEventName='user_prompt_submit', promptId=t1, prompt='discard_this_fixture', **common_grok))
+    for _ in range(2):
+        grok_evt(dict(hook_event_name='Stop', hookEventName='stop', reason='end_turn', promptId=t1, stopHookActive=False, **common_grok))
+    grok_evt(dict(hook_event_name='SessionEnd', hookEventName='session_end', reason='shutdown', **common_grok))
+    grok_evt(dict(hook_event_name='Stop', hookEventName='stop', reason='shutdown', stopHookActive=False, **common_grok))
+    # Failed-start bad-model teardown (only session_id, no promptId) adds nothing.
+    bad_sess = '01a2ce66-3229-7b02-bb42-16985bda0902'
+    grok_evt(dict(hook_event_name='SessionEnd', reason='shutdown', sessionId=bad_sess, session_id=bad_sess))
+    grok_evt(dict(hook_event_name='Stop', reason='shutdown', sessionId=bad_sess, session_id=bad_sess))
+    assert grok_rows() == [(t_legacy, 'grok-4'), (t1.replace('-', ''), '')]
+    # Legacy round-1 grok_models schema (without `a` or `conflict`) upgrades cleanly on next hook call.
+    with sqlite3.connect(root / 'quota.db') as db:
+        db.executescript("DROP TABLE IF EXISTS grok_models; CREATE TABLE grok_models(id TEXT PRIMARY KEY, model TEXT NOT NULL, t INTEGER NOT NULL);")
+    # Turn 2 (resumed): status-line fires BEFORE Stop; must NOT record run until completed Stop arrives.
+    for _ in range(2):
+        st_out = grok_evt(dict(prompt_id=t2, model=dict(id='grok-4.5-build', display_name='Grok 4.5'), cwd='discard_this_fixture'), subcmd='grok-status')
+        assert st_out == 'Grok 4.5', st_out
+    assert grok_rows() == [(t_legacy, 'grok-4'), (t1.replace('-', ''), '')]
+    grok_evt(dict(hook_event_name='Stop', hookEventName='stop', reason='end_turn', promptId=t2, subagentType=None, **common_grok))
+    assert grok_rows() == [(t_legacy, 'grok-4'), (t1.replace('-', ''), ''), (t2.replace('-', ''), 'Grok 4.5')]
+    # Turn 3 (resumed, model switched): Stop arrives BEFORE late status-line snapshot; late backfill fills empty model,
+    # and subsequent empty or different status snapshots do NOT clear or overwrite known model.
+    grok_evt(dict(hook_event_name='Stop', hookEventName='stop', reason='end_turn', promptId=t3, **common_grok))
+    assert grok_rows()[-1] == (t3.replace('-', ''), '')
+    grok_evt(dict(prompt_id=t3, model=dict(id='grok-4.6-build', display_name='Grok 4.6')), subcmd='grok-status')
+    grok_evt(dict(prompt_id=t3, model=''), subcmd='grok-status')
+    grok_evt(dict(prompt_id=t3, model='Grok 4.5'), subcmd='grok-status')
+    assert grok_rows()[-1] == (t3.replace('-', ''), 'Grok 4.6')
+    # Mid-turn model switch (conflicting snapshots before Stop):
+    # - Without authoritative Stop model -> unknown ("") rather than mislabeling, and late snapshot does not ambiguously fill.
+    # - With authoritative Stop model -> Stop model wins.
+    t_conflict = '66666666-7777-8888-9999-aaaaaaaaaaaa'
+    grok_evt(dict(prompt_id=t_conflict, model=dict(display_name='Grok 4.5')), subcmd='grok-status')
+    grok_evt(dict(prompt_id=t_conflict, model=dict(display_name='Grok 4.6')), subcmd='grok-status')
+    grok_evt(dict(hook_event_name='Stop', reason='end_turn', promptId=t_conflict, **common_grok))
+    grok_evt(dict(prompt_id=t_conflict, model=dict(display_name='Grok 4.6')), subcmd='grok-status')
+    assert grok_rows()[-1] == (t_conflict.replace('-', ''), '')
+    t_conflict_auth = '77777777-8888-9999-aaaa-bbbbbbbbbbbb'
+    grok_evt(dict(prompt_id=t_conflict_auth, model='Grok 4.5'), subcmd='grok-status')
+    grok_evt(dict(prompt_id=t_conflict_auth, model='Grok 4.6'), subcmd='grok-status')
+    grok_evt(dict(hook_event_name='Stop', reason='end_turn', promptId=t_conflict_auth, model='Grok 4.5', **common_grok))
+    assert grok_rows()[-1] == (t_conflict_auth.replace('-', ''), 'Grok 4.5')
+    # TTL enforced on read + account scoping: expired (8d old) and other-account pending rows are not used by Stop.
+    t_expired = '88888888-9999-aaaa-bbbb-cccccccccccc'
+    t_other_acct = '99999999-aaaa-bbbb-cccc-dddddddddddd'
+    with sqlite3.connect(root / 'quota.db') as db:
+        db.execute("INSERT INTO grok_models(a,id,model,t,conflict) VALUES('work',?,?,?,0)", (t_expired.replace('-', ''), 'Grok 4.5', int(time.time()) - 8 * 86400))
+        db.execute("INSERT INTO grok_models(a,id,model,t,conflict) VALUES('other',?,?,?,0)", (t_other_acct.replace('-', ''), 'Grok 4.5', int(time.time())))
+    grok_evt(dict(hook_event_name='Stop', reason='end_turn', promptId=t_expired, **common_grok))
+    grok_evt(dict(hook_event_name='Stop', reason='end_turn', promptId=t_other_acct, **common_grok))
+    assert grok_rows()[-2:] == [(t_expired.replace('-', ''), ''), (t_other_acct.replace('-', ''), '')]
+    # Cancelled / failed / subagent / status-on-Stop-entrypoint turns must NOT be counted.
+    grok_evt(dict(prompt_id=t4, model=dict(id='grok-4.6-build', display_name='Grok 4.6')), subcmd='grok-status')
+    for bad_evt in [
+        dict(prompt_id=t4, model='Grok 4.6'),
+        dict(hook_event_name='StopFailure', promptId=t4, **common_grok),
+        dict(hook_event_name='StopCancelled', promptId=t4, **common_grok),
+        dict(hook_event_name='Stop', reason='cancelled', promptId=t4, **common_grok),
+        dict(hook_event_name='Stop', reason='channel_closed', promptId=t4, **common_grok),
+        dict(hook_event_name='Stop', reason='end_turn', promptId=t4, subagentType='explore', **common_grok),
+        dict(hook_event_name='Stop', reason='end_turn', promptId=t4, agent_type='explore', **common_grok),
+        dict(hook_event_name='Stop', reason='end_turn', promptId='not-a-uuid', **common_grok),
+        dict(hook_event_name='Stop', reason='end_turn', promptId='remote-turn-abc123', **common_grok),
+    ]:
+        grok_evt(bad_evt)
+    # Placeholder "auto" model, JSON null optional fields, and malformed inputs are handled safely.
+    t5 = '22222222-3333-4444-5555-666666666666'
+    grok_evt(dict(prompt_id=t5, model='auto'), subcmd='grok-status')
+    grok_evt(dict(hook_event_name='Stop', reason=None, promptId=t5, turn_id=None, model='auto', **common_grok))
+    for bad_raw in ['', '{', '[]', 'null', '{}', '\x00']:
+        grok_evt(bad_raw, subcmd='grok')
+        assert grok_evt(bad_raw, subcmd='grok-status') == ''
+    assert grok_rows() == [
+        (t_legacy, 'grok-4'),
+        (t1.replace('-', ''), ''),
+        (t2.replace('-', ''), 'Grok 4.5'),
+        (t3.replace('-', ''), 'Grok 4.6'),
+        (t_conflict.replace('-', ''), ''),
+        (t_conflict_auth.replace('-', ''), 'Grok 4.5'),
+        (t_expired.replace('-', ''), ''),
+        (t_other_acct.replace('-', ''), ''),
+        (t5.replace('-', ''), ''),
+    ]
     p=subprocess.Popen([binary],cwd=root,env={**os.environ,'PATH':directory})
     try:
         for _ in range(80):
@@ -74,7 +185,15 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
         assert rows_ev=={
             ('Codex','work','a'*32,'gpt-5-codex'),
             ('Claude','work','c'*32,'Opus'),
-            ('Grok Build','work','d'*32,'grok-4'),
+            ('Grok Build','work',t_legacy,'grok-4'),
+            ('Grok Build','work',t1.replace('-',''),''),
+            ('Grok Build','work',t2.replace('-',''),'Grok 4.5'),
+            ('Grok Build','work',t3.replace('-',''),'Grok 4.6'),
+            ('Grok Build','work',t_conflict.replace('-',''),''),
+            ('Grok Build','work',t_conflict_auth.replace('-',''),'Grok 4.5'),
+            ('Grok Build','work',t_expired.replace('-',''),''),
+            ('Grok Build','work',t_other_acct.replace('-',''),''),
+            ('Grok Build','work',t5.replace('-',''),''),
         }
     # Antigravity sends no turn ID. These event sequences were captured from agy 1.6.6.
     def agy(event,conv='1',step=None,call=0,model='gemini-pro',raw=None,**extra):
@@ -133,6 +252,10 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
             if cfg_text:(Path(empty)/'config.json').write_text(cfg_text)
             res=subprocess.run([binary,'hook','antigravity',empty],input=json.dumps(dict(hookEventName='Stop',conversationId='1'*32)),text=True,capture_output=True,check=True)
             assert json.loads(res.stdout)=={} and res.stderr==''
+            res_g=subprocess.run([binary,'hook','grok',empty],input=json.dumps(dict(hook_event_name='Stop',reason='end_turn',promptId=t1)),text=True,capture_output=True,check=True)
+            assert json.loads(res_g.stdout)=={} and res_g.stderr==''
+            res_gs=subprocess.run([binary,'hook','grok-status',empty],input=json.dumps(dict(prompt_id=t1,model='Grok 4.5')),text=True,capture_output=True,check=True)
+            assert res_gs.stdout=='' and res_gs.stderr==''
             assert not (Path(empty)/'quota.db').exists()
     # The dashboard's data shows them.
     p=subprocess.Popen([binary],cwd=root,env={**os.environ,'PATH':directory})
@@ -147,9 +270,12 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
         p.terminate()
         p.wait()
     counts={}
+    grok_counts={}
     for r in runs:
         if r['provider']=='Antigravity':counts[r['model']]=sum(r['runs'][1::2])
+        if r['provider']=='Grok Build':grok_counts[r['model']]=sum(r['runs'][1::2])
     assert counts=={m:seen.count(m) for m in set(seen)},counts
+    assert grok_counts=={'':5,'grok-4':1,'Grok 4.5':2,'Grok 4.6':1},grok_counts
     for path in root.glob('quota.db*'):
         assert b'discard_this_fixture' not in path.read_bytes()
     pair=subprocess.run([binary,'pair','https://lab.tail123.ts.net'],cwd=root,text=True,capture_output=True,check=True)
@@ -158,7 +284,7 @@ print('{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":40.0,"cu
     assert 'x'*48 not in pair.stdout
     # Exercise quotabar status (human-readable, --json, and --live).
     st_text=subprocess.run([binary,'status'],cwd=root,text=True,capture_output=True,check=True)
-    for text in ['Codex','Claude','Grok Build','━','Models used in the last 30 days','Opus','gpt-5-codex','grok-4','gemini-pro']:
+    for text in ['Codex','Claude','Grok Build','━','Models used in the last 30 days','Opus','gpt-5-codex','grok-4','Grok 4.5','Grok 4.6','gemini-pro']:
         assert text in st_text.stdout,(text,st_text.stdout)
     assert '\x1b' not in st_text.stdout
     st_json=json.loads(subprocess.run([binary,'status','--json'],cwd=root,text=True,capture_output=True,check=True).stdout)
@@ -408,16 +534,20 @@ else:
     # Uninstall must take its own hooks along, and nothing else.
     codex_hooks=fake_home/'.codex'/'hooks.json'
     grok_hooks=fake_home/'.grok'/'hooks'/'quotabar.json'
+    grok_cfg=fake_home/'.grok'/'config.toml'
     entry=lambda c:dict(hooks=[dict(type='command',command=c)])
     for f in (codex_hooks,grok_hooks):f.parent.mkdir(parents=True)
     codex_hooks.write_text(json.dumps(dict(hooks=dict(Stop=[entry('mine'),entry('"/x/quotabar" hook codex "/d"')]))))
     grok_hooks.write_text(json.dumps(dict(hooks=dict(Stop=[entry('"/x/quotabar" hook grok "/d"')]))))
+    grok_cfg.write_text('[ui]\ntheme = "dark"\n\n[ui.status_line]\ntype = "command"\ncommand = "\\"/x/quotabar\\" hook grok-status \\"/d\\""\n')
 
     # 9. quotabar uninstall removes service + only the '/' Tailscale Serve route, preserving data dir.
     uninst=subprocess.run([binary,'uninstall'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
     assert 'Data preserved at' in uninst.stdout
     assert json.loads(codex_hooks.read_text())==dict(hooks=dict(Stop=[entry('mine')]))
     assert not grok_hooks.exists()
+    assert grok_cfg.read_text()=='[ui]\ntheme = "dark"\n'
+    assert 'Removed Grok Build status_line hook from' in uninst.stdout
     assert 'Removed Antigravity hook from' in uninst.stdout
     assert json.loads(agy_hooks.read_text())==mine
     after=agy_hooks.read_bytes()
@@ -451,6 +581,61 @@ else:
     assert 'Removed Claude Code statusLine hook' in c_uninst.stdout
     cs_after=json.loads(claude_settings.read_text())
     assert cs_after==dict(theme='dark-ansi')
+
+    # 10c. Interactive setup configures Grok Build Stop + status_line hooks idempotently and preserves custom status_line.
+    bin_script('grok','sys.exit(0)\n')
+    subprocess.run([binary,'setup','--yes','--no-service'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    grok_cfg.parent.mkdir(parents=True,exist_ok=True)
+    grok_cfg.write_text('[ui]\ntheme = "dark"\n')
+    def interactive_grok_setup():
+        import pty,select
+        pid,fd=pty.fork()
+        if pid==0:
+            os.chdir(empty_cwd)
+            os.execve(binary,[str(binary),'setup','--no-service'],env)
+        out=''
+        answered=0
+        deadline=time.time()+20
+        while time.time()<deadline:
+            if not select.select([fd],[],[],1)[0]:continue
+            try:chunk=os.read(fd,4096)
+            except OSError:break
+            if not chunk:break
+            out+=chunk.decode(errors='replace')
+            questions=re.findall(r'[^\n]*\? \[[yYnN]/[yYnN]\]:? ?',out)
+            for q in questions[answered:]:os.write(fd,b'y\n' if 'Grok Build' in q else b'n\n')
+            answered=len(questions)
+        os.close(fd)
+        assert os.waitpid(pid,0)[1]==0,out
+        return out
+    g_out1=interactive_grok_setup()
+    assert 'Grok Build hook: configured in' in g_out1 and 'Grok Build status_line hook: configured in' in g_out1, g_out1
+    g_before_h=grok_hooks.read_bytes()
+    g_before_c=grok_cfg.read_bytes()
+    g_out2=interactive_grok_setup()
+    assert 'Grok Build hook: already configured' in g_out2 and 'Grok Build status_line hook: already configured' in g_out2, g_out2
+    assert grok_hooks.read_bytes()==g_before_h and grok_cfg.read_bytes()==g_before_c
+    # Run the installed Grok status_line and Stop commands end-to-end.
+    import tomllib
+    g_stop_cmd=json.loads(grok_hooks.read_text())['hooks']['Stop'][0]['hooks'][0]['command']
+    g_status_cmd=tomllib.loads(grok_cfg.read_text())['ui']['status_line']['command']
+    g_pid='33333333-4444-5555-6666-777777777777'
+    r_st=subprocess.run(['/bin/sh','-c',g_status_cmd],cwd=empty_cwd,env=env,input=json.dumps(dict(prompt_id=g_pid,model=dict(id='grok-4.5-build',display_name='Grok 4.5'))),text=True,capture_output=True,check=True)
+    assert r_st.stdout.strip()=='Grok 4.5' and r_st.stderr==''
+    r_sp=subprocess.run(['/bin/sh','-c',g_stop_cmd],cwd=empty_cwd,env=env,input=json.dumps(dict(hook_event_name='Stop',reason='end_turn',promptId=g_pid)),text=True,capture_output=True,check=True)
+    assert json.loads(r_sp.stdout)=={} and r_sp.stderr==''
+    with sqlite3.connect(data_dir/'quota.db') as db:
+        assert db.execute("SELECT id,model FROM events WHERE p='Grok Build'").fetchall()==[(g_pid.replace('-',''),'Grok 4.5')]
+    g_uninst=subprocess.run([binary,'uninstall'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert not grok_hooks.exists() and grok_cfg.read_text()=='[ui]\ntheme = "dark"\n'
+    # Custom status_line is never overwritten or removed.
+    custom_toml='[ui.status_line]\ntype = "command"\ncommand = "my-custom-status"\n'
+    grok_cfg.write_text(custom_toml)
+    g_out3=interactive_grok_setup()
+    assert 'Grok Build status_line hook: skipped' in g_out3, g_out3
+    assert grok_cfg.read_text()==custom_toml
+    subprocess.run([binary,'uninstall','--purge'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)
+    assert grok_cfg.read_text()==custom_toml
 
     # 11. --help and --version work cleanly.
     help_res=subprocess.run([binary,'--help'],cwd=empty_cwd,env=env,text=True,capture_output=True,check=True)

@@ -498,31 +498,252 @@ fn codex_stop(directory: &std::path::Path) -> Option<()> {
     .ok()?;
     Some(())
 }
-// Deserialize only hook_event_name, opaque turn/session ID, and optional model from Grok hooks.
-fn grok_hook(directory: &std::path::Path) -> Option<()> {
+const GROK_PENDING_TTL: i64 = 7 * 86400;
+const GROK_PENDING_MAX: i64 = 512;
+fn opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn sanitize_grok_model(raw: &Value, camel: &Value, snake: &Value) -> String {
+    for v in [raw, camel, snake] {
+        let m = extract_model(v);
+        if !m.is_empty() && !m.eq_ignore_ascii_case("auto") {
+            return m;
+        }
+    }
+    String::new()
+}
+fn ensure_grok_models(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let exists = tx
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grok_models'")?
+        .exists([])?;
+    if exists {
+        let cols: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('grok_models') WHERE name IN ('a','conflict')",
+            [],
+            |r| r.get(0),
+        )?;
+        if cols < 2 {
+            tx.execute_batch("DROP TABLE grok_models;")?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS grok_models(a TEXT NOT NULL,id TEXT NOT NULL,model TEXT NOT NULL,t INTEGER NOT NULL,conflict INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(a,id))",
+    )
+}
+fn prune_grok_models(tx: &rusqlite::Transaction<'_>, cutoff: i64) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM grok_models WHERE t<?", [cutoff])?;
+    tx.execute(
+        "DELETE FROM grok_models WHERE rowid NOT IN (SELECT rowid FROM grok_models ORDER BY t DESC, rowid DESC LIMIT ?)",
+        [GROK_PENDING_MAX],
+    )?;
+    Ok(())
+}
+fn grok_quota_summary(c: &Connection, alias: &str) -> Option<String> {
+    let data: String = c
+        .query_row(
+            "SELECT data FROM samples WHERE p='Grok Build' AND a=? AND data!='null' ORDER BY t DESC LIMIT 1",
+            [alias],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()??;
+    let windows: Vec<Value> = serde_json::from_str(&data).ok()?;
+    let parts: Vec<String> = windows
+        .iter()
+        .filter_map(|w| {
+            let label = w["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| w["id"].as_str())?;
+            let left = w["left"].as_f64()?.round() as i64;
+            Some(format!("{label} {left}%"))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+// Deserialize only whitelisted metadata fields from Grok lifecycle Stop hooks or status-line
+// snapshots. Never fall back to session_id, never count subagents/teardown/cancellation/failure,
+// and never record a run from a status snapshot alone.
+fn grok_hook(directory: &std::path::Path, status_only: bool) -> Option<String> {
     use std::io::Read;
     #[derive(Deserialize)]
     struct Hook {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "opt_string")]
         hook_event_name: String,
-        #[serde(default)]
+        #[serde(default, rename = "hookEventName", deserialize_with = "opt_string")]
+        hook_event_name_camel: String,
+        #[serde(default, rename = "promptId", deserialize_with = "opt_string")]
+        prompt_id_camel: String,
+        #[serde(default, deserialize_with = "opt_string")]
+        prompt_id: String,
+        #[serde(default, deserialize_with = "opt_string")]
         turn_id: String,
-        #[serde(default)]
-        session_id: String,
+        #[serde(default, deserialize_with = "opt_string")]
+        reason: String,
+        #[serde(default, rename = "subagentType", deserialize_with = "opt_string")]
+        subagent_type_camel: String,
+        #[serde(default, deserialize_with = "opt_string")]
+        subagent_type: String,
+        #[serde(default, deserialize_with = "opt_string")]
+        agent_type: String,
         #[serde(default)]
         model: Value,
+        #[serde(default, rename = "modelName")]
+        model_name_camel: Value,
+        #[serde(default)]
+        model_name: Value,
     }
     let hook: Hook = serde_json::from_reader(std::io::stdin().lock().take(4 * 1024 * 1024)).ok()?;
-    if !matches!(hook.hook_event_name.as_str(), "Stop" | "SessionEnd") {
+    let event = if !hook.hook_event_name.is_empty() {
+        hook.hook_event_name.as_str()
+    } else {
+        hook.hook_event_name_camel.as_str()
+    };
+    let model = sanitize_grok_model(&hook.model, &hook.model_name_camel, &hook.model_name);
+    let raw_id = [&hook.prompt_id_camel, &hook.prompt_id, &hook.turn_id]
+        .into_iter()
+        .find(|s| !s.is_empty());
+    let id = raw_id.and_then(|s| normalize_hex_id(s));
+
+    if status_only {
+        if !event.is_empty() {
+            return None;
+        }
+        let cfg: Config =
+            serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
+        let alias = cfg.accounts.get("Grok Build")?;
+        let mut quota_line = None;
+        if let (Some(id), false) = (&id, model.is_empty()) {
+            let mut conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .ok()?;
+            ensure_grok_models(&tx).ok()?;
+            let t = now();
+            let cutoff = t - GROK_PENDING_TTL;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT model FROM events WHERE p='Grok Build' AND a=? AND id=?",
+                    [alias.as_str(), id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()?;
+            if let Some(known) = existing {
+                let conflicted = tx
+                    .query_row(
+                        "SELECT conflict FROM grok_models WHERE a=? AND id=? AND t>=?",
+                        params![alias, id, cutoff],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .ok()?
+                    .is_some_and(|c| c != 0);
+                if known.is_empty() && !conflicted {
+                    tx.execute(
+                        "UPDATE events SET model=? WHERE p='Grok Build' AND a=? AND id=? AND model=''",
+                        params![model, alias, id],
+                    )
+                    .ok()?;
+                }
+            } else {
+                let pending: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT model,conflict FROM grok_models WHERE a=? AND id=? AND t>=?",
+                        params![alias, id, cutoff],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .ok()?;
+                match pending {
+                    Some((prev, conflict)) if conflict != 0 || prev != model => {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO grok_models(a,id,model,t,conflict) VALUES(?,?,'',?,1)",
+                            params![alias, id, t],
+                        )
+                        .ok()?;
+                    }
+                    _ => {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO grok_models(a,id,model,t,conflict) VALUES(?,?,?,?,0)",
+                            params![alias, id, model, t],
+                        )
+                        .ok()?;
+                    }
+                }
+                prune_grok_models(&tx, cutoff).ok()?;
+            }
+            quota_line = grok_quota_summary(&tx, alias);
+            tx.commit().ok()?;
+        } else if let Ok(conn) = open_db(directory.join("quota.db"), false, HOOK_BUSY) {
+            quota_line = grok_quota_summary(&conn, alias);
+        }
+        let mut parts = Vec::new();
+        if !model.is_empty() {
+            parts.push(model);
+        }
+        if let Some(q) = quota_line {
+            parts.push(q);
+        }
+        return (!parts.is_empty()).then(|| parts.join(" · "));
+    }
+
+    if !matches!(event, "Stop" | "stop") {
         return None;
     }
-    let id = normalize_hex_id(&hook.turn_id).or_else(|| normalize_hex_id(&hook.session_id))?;
-    let model = extract_model(&hook.model);
+    if !hook.reason.is_empty() && hook.reason != "end_turn" {
+        return None;
+    }
+    if !hook.subagent_type_camel.is_empty()
+        || !hook.subagent_type.is_empty()
+        || !hook.agent_type.is_empty()
+    {
+        return None;
+    }
+    let id = id?;
     let cfg: Config =
         serde_json::from_slice(&std::fs::read(directory.join("config.json")).ok()?).ok()?;
     let alias = cfg.accounts.get("Grok Build")?;
-    let conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
-    record_run(&conn, "Grok Build", alias, now(), &id, &model)
+    let mut conn = open_db(directory.join("quota.db"), true, HOOK_BUSY).ok()?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .ok()?;
+    ensure_grok_models(&tx).ok()?;
+    let t = now();
+    let cutoff = t - GROK_PENDING_TTL;
+    let pending: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT model,conflict FROM grok_models WHERE a=? AND id=? AND t>=?",
+            params![alias, id, cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    let (pending_model, conflicted) = pending.unwrap_or((String::new(), 0));
+    if conflicted != 0 {
+        tx.execute(
+            "INSERT OR REPLACE INTO grok_models(a,id,model,t,conflict) VALUES(?,?,'',?,1)",
+            params![alias, id, t],
+        )
+        .ok()?;
+    } else {
+        tx.execute(
+            "DELETE FROM grok_models WHERE a=? AND id=?",
+            params![alias, id],
+        )
+        .ok()?;
+    }
+    prune_grok_models(&tx, cutoff).ok()?;
+    let effective = if !model.is_empty() {
+        model
+    } else if conflicted == 0 {
+        pending_model
+    } else {
+        String::new()
+    };
+    record_run(&tx, "Grok Build", alias, t, &id, &effective)?;
+    tx.commit().ok()?;
+    Some(String::new())
 }
 // Deserialize only the event, opaque conversation IDs, step counters, end state and model from
 // Antigravity hooks, never the prompt or paths they also carry.
@@ -1126,7 +1347,7 @@ Usage:
   quotabar setup [--yes] [--no-service] Interactive setup wizard & background service
   quotabar uninstall [--purge]         Stop and remove background service & hooks
   quotabar pair [url] [client-index]   Show pairing QR (auto-detects Tailscale when url omitted)
-  quotabar hook <claude|codex|grok|antigravity> [dir] Provider hook handler (reads JSON on stdin)
+  quotabar hook <claude|codex|grok|grok-status|antigravity> [dir] Provider hook handler (reads JSON on stdin)
   quotabar record <provider> <hex-id> [model] Record a completed run event
   quotabar -v, --version               Print CLI version",
         env!("CARGO_PKG_VERSION")
@@ -1194,8 +1415,19 @@ fn main() {
                     .get(2)
                     .map(PathBuf::from)
                     .unwrap_or_else(setup::resolve_data_dir);
-                let _ = grok_hook(&dir);
+                let _ = grok_hook(&dir, false);
                 println!("{{}}");
+            }
+            Some("grok-status") => {
+                let dir = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(setup::resolve_data_dir);
+                if let Some(line) = grok_hook(&dir, true) {
+                    if !line.is_empty() {
+                        println!("{line}");
+                    }
+                }
             }
             Some("antigravity") => {
                 let dir = args
@@ -1207,11 +1439,11 @@ fn main() {
             }
             Some("-h" | "--help") | None => {
                 println!(
-                    "Usage: quotabar hook <claude|codex|grok|antigravity> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude  Claude Code statusLine hook (records 5h/7d rate limits & model)\n  codex   Codex Stop hook (records completed run events & optional model)\n  grok    Grok Build Stop/SessionEnd hook (records completed run events & model)\n  antigravity  Antigravity PreInvocation/Stop hook (records completed run events & model)"
+                    "Usage: quotabar hook <claude|codex|grok|grok-status|antigravity> [dir]\n\nProvider hook handlers (read minimal JSON from stdin):\n  claude       Claude Code statusLine hook (records 5h/7d rate limits & model)\n  codex        Codex Stop hook (records completed run events & optional model)\n  grok         Grok Build Stop hook (records completed run events & model)\n  grok-status  Grok Build status-line hook (records pending/backfill model metadata)\n  antigravity  Antigravity PreInvocation/Stop hook (records completed run events & model)"
                 );
             }
             Some(other) => {
-                eprintln!("Unknown hook target: {other} (expected `claude`, `codex`, `grok`, or `antigravity`)");
+                eprintln!("Unknown hook target: {other} (expected `claude`, `codex`, `grok`, `grok-status`, or `antigravity`)");
                 std::process::exit(2);
             }
         }

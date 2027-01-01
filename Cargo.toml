@@ -31,6 +31,7 @@ pkg-fmt = "zip"
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps users' settings files in the order they wrote them.
 serde_json = { version = "1", features = ["preserve_order"] }
+toml_edit = { version = "0.22.27", default-features = false, features = ["parse", "display"] }
 tiny_http = "0.12"
 wait-timeout = "0.2"
 subtle = "2"

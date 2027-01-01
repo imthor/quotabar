@@ -443,7 +443,6 @@ pub fn remove_claude_status_line(settings_path: &Path) -> bool {
 }
 
 const CODEX_HOOK: &[&str] = &["hook codex", "codex-stop"];
-const GROK_HOOK: &[&str] = &["hook grok"];
 const ANTIGRAVITY_HOOK: &[&str] = &["hook antigravity"];
 const ANTIGRAVITY_EVENTS: [&str; 2] = ["PreInvocation", "Stop"];
 
@@ -542,6 +541,544 @@ pub fn remove_stop_hook(hooks_path: &Path, markers: &[&str]) -> bool {
     }
     serde_json::to_string_pretty(&root)
         .is_ok_and(|pretty| replace_file(hooks_path, &(pretty + "\n"), false).is_ok())
+}
+
+fn parse_command_argv(cmd: &str) -> Option<Vec<String>> {
+    if cmd.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return None;
+    }
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if in_token {
+                    argv.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(sc);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(dc) = chars.next() {
+                    match dc {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => match chars.peek().copied() {
+                            Some('"' | '\\') => current.push(chars.next()?),
+                            Some(_) => current.push('\\'),
+                            None => return None,
+                        },
+                        '$' | '`' => return None,
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                in_token = true;
+                current.push(chars.next()?);
+            }
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`' | '$' | '#' | '*' | '?' | '~' | '!' => {
+                return None;
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_token {
+        argv.push(current);
+    }
+    (!argv.is_empty()).then_some(argv)
+}
+
+fn is_owned_grok_command(cmd: &str, expected_subcmd: &str) -> bool {
+    let Some(argv) = parse_command_argv(cmd) else {
+        return false;
+    };
+    if !(argv.len() == 3 || argv.len() == 4) {
+        return false;
+    }
+    let base = argv[0].rsplit(['/', '\\']).next().unwrap_or("");
+    let is_quotabar_bin = base == "quotabar" || base.eq_ignore_ascii_case("quotabar.exe");
+    if !is_quotabar_bin || argv[1] != "hook" || argv[2] != expected_subcmd {
+        return false;
+    }
+    argv.get(3)
+        .is_none_or(|dir| !dir.is_empty() && !dir.starts_with('-'))
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn reject_dangling_symlink(path: &Path) -> Result<(), String> {
+    if is_symlink(path) && fs::metadata(path).is_err() {
+        return Err(format!("{} is a dangling symlink", path.display()));
+    }
+    Ok(())
+}
+
+fn is_owned_grok_stop_item(item: &Value) -> bool {
+    item["type"].as_str() == Some("command")
+        && item["command"]
+            .as_str()
+            .is_some_and(|cmd| is_owned_grok_command(cmd, "grok"))
+}
+
+pub fn configure_grok_stop_hook(hooks_path: &Path, command: &str) -> Result<String, String> {
+    reject_dangling_symlink(hooks_path)?;
+    let mut root: Value = if hooks_path.is_file() {
+        let raw = fs::read_to_string(hooks_path)
+            .map_err(|e| format!("Failed to read {}: {e}", hooks_path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not valid JSON: {e}", hooks_path.display()))?
+    } else {
+        json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a JSON object", hooks_path.display()))?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("`hooks` in {} must be a JSON object", hooks_path.display()))?;
+    let stop = hooks
+        .entry("Stop")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("`hooks.Stop` in {} must be an array", hooks_path.display()))?;
+    let mut updated = false;
+    let mut found = false;
+    for item in stop
+        .iter_mut()
+        .filter_map(|entry| entry.get_mut("hooks")?.as_array_mut())
+        .flatten()
+    {
+        if is_owned_grok_stop_item(item) {
+            found = true;
+            if item["command"].as_str() != Some(command) {
+                item["command"] = Value::String(command.to_string());
+                updated = true;
+            }
+        }
+    }
+    if found && !updated {
+        return Ok("already configured".into());
+    }
+    if !found {
+        stop.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
+    }
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize {}: {e}", hooks_path.display()))?;
+    replace_file(hooks_path, &(pretty + "\n"), false)?;
+    Ok(format!(
+        "{} in {}",
+        if updated { "updated" } else { "configured" },
+        hooks_path.display()
+    ))
+}
+
+/// Remove only QuotaBar's positively owned Grok Stop hooks, preserving user metadata and symlinks.
+pub fn remove_grok_stop_hook(hooks_path: &Path) -> bool {
+    if reject_dangling_symlink(hooks_path).is_err() {
+        return false;
+    }
+    let Some(mut root) = fs::read_to_string(hooks_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(stop) = hooks.get_mut("Stop").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut removed = false;
+    stop.retain_mut(|entry| {
+        let extra_meta = entry.as_object().is_some_and(|o| o.len() > 1);
+        let Some(items) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = items.len();
+        items.retain(|item| !is_owned_grok_stop_item(item));
+        let changed = items.len() != before;
+        removed |= changed;
+        !(changed && items.is_empty() && !extra_meta)
+    });
+    if !removed {
+        return false;
+    }
+    if stop.is_empty() {
+        hooks.shift_remove("Stop");
+    }
+    if hooks.is_empty() {
+        if let Some(obj) = root.as_object_mut() {
+            obj.shift_remove("hooks");
+        }
+    }
+    if root.as_object().is_some_and(|o| o.is_empty())
+        && hooks_path.file_name().is_some_and(|n| n == "quotabar.json")
+        && !is_symlink(hooks_path)
+    {
+        return fs::remove_file(hooks_path).is_ok();
+    }
+    serde_json::to_string_pretty(&root)
+        .is_ok_and(|pretty| replace_file(hooks_path, &(pretty + "\n"), false).is_ok())
+}
+
+enum GrokStatusOwnership {
+    Owned(String),
+    Foreign,
+}
+
+fn classify_grok_status_table(tbl: &toml_edit::Table) -> GrokStatusOwnership {
+    let ty = tbl.get("type").and_then(|v| v.as_str());
+    let cmd = tbl.get("command").and_then(|v| v.as_str());
+    if ty == Some("command") && cmd.is_some_and(|c| is_owned_grok_command(c, "grok-status")) {
+        GrokStatusOwnership::Owned(cmd.unwrap().to_string())
+    } else {
+        GrokStatusOwnership::Foreign
+    }
+}
+
+fn classify_grok_status_inline(tbl: &toml_edit::InlineTable) -> GrokStatusOwnership {
+    let ty = tbl.get("type").and_then(|v| v.as_str());
+    let cmd = tbl.get("command").and_then(|v| v.as_str());
+    if ty == Some("command") && cmd.is_some_and(|c| is_owned_grok_command(c, "grok-status")) {
+        GrokStatusOwnership::Owned(cmd.unwrap().to_string())
+    } else {
+        GrokStatusOwnership::Foreign
+    }
+}
+
+fn classify_grok_status_item(item: &toml_edit::Item) -> GrokStatusOwnership {
+    match item {
+        toml_edit::Item::Table(t) => classify_grok_status_table(t),
+        toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => classify_grok_status_inline(t),
+        _ => GrokStatusOwnership::Foreign,
+    }
+}
+
+fn update_toml_string_preserving_decor(slot: &mut toml_edit::Value, new_val: &str) {
+    let decor = slot.decor().clone();
+    let mut v = toml_edit::Value::from(new_val);
+    *v.decor_mut() = decor;
+    *slot = v;
+}
+
+fn collect_comments(raw: Option<&toml_edit::RawString>, out: &mut Vec<String>) {
+    let Some(s) = raw.and_then(|r| r.as_str()) else {
+        return;
+    };
+    for line in s.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            out.push(trimmed.to_string());
+        }
+    }
+}
+
+fn collect_table_key_comments(tbl: &toml_edit::Table, key: &str, out: &mut Vec<String>) {
+    if let Some((k, item)) = tbl.get_key_value(key) {
+        collect_comments(k.leaf_decor().prefix(), out);
+        if let Some(v) = item.as_value() {
+            collect_comments(v.decor().suffix(), out);
+        }
+    }
+}
+
+fn collect_inline_key_comments(tbl: &toml_edit::InlineTable, key: &str, out: &mut Vec<String>) {
+    if let Some((k, val)) = tbl.get_key_value(key) {
+        collect_comments(k.leaf_decor().prefix(), out);
+        if let Some(v) = val.as_value() {
+            collect_comments(v.decor().suffix(), out);
+        }
+    }
+}
+
+fn prepend_comments_to_decor(decor: &mut toml_edit::Decor, comments: &[String]) {
+    if comments.is_empty() {
+        return;
+    }
+    let existing = decor.prefix().and_then(|r| r.as_str()).unwrap_or("");
+    let prefix = format!("{}\n{existing}", comments.join("\n"));
+    decor.set_prefix(prefix);
+}
+
+fn preserve_line_endings(raw: &str, mut rendered: String) -> String {
+    let pure_crlf = raw.contains("\r\n") && !raw.replace("\r\n", "").contains('\n');
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    if pure_crlf {
+        rendered.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rendered
+    }
+}
+
+pub fn configure_grok_status_line(config_path: &Path, command: &str) -> Result<String, String> {
+    reject_dangling_symlink(config_path)?;
+    let raw = if config_path.is_file() {
+        fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?
+    } else {
+        String::new()
+    };
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("{} is not valid TOML: {e}", config_path.display()))?;
+    let mut action = "configured";
+    match doc.get_mut("ui") {
+        None => {
+            let mut ui = toml_edit::Table::new();
+            ui.set_implicit(true);
+            let mut sl = toml_edit::Table::new();
+            sl.insert("type", toml_edit::value("command"));
+            sl.insert("command", toml_edit::value(command));
+            ui.insert("status_line", toml_edit::Item::Table(sl));
+            doc.insert("ui", toml_edit::Item::Table(ui));
+        }
+        Some(toml_edit::Item::Table(ui)) => match ui.get_mut("status_line") {
+            None => {
+                let mut sl = toml_edit::Table::new();
+                sl.insert("type", toml_edit::value("command"));
+                sl.insert("command", toml_edit::value(command));
+                ui.insert("status_line", toml_edit::Item::Table(sl));
+            }
+            Some(sl_item) => match classify_grok_status_item(sl_item) {
+                GrokStatusOwnership::Foreign => {
+                    return Ok(format!(
+                        "skipped (existing ui.status_line preserved in {})",
+                        config_path.display()
+                    ));
+                }
+                GrokStatusOwnership::Owned(existing) => {
+                    if existing == command {
+                        return Ok("already configured".into());
+                    }
+                    match sl_item {
+                        toml_edit::Item::Table(t) => {
+                            if let Some(toml_edit::Item::Value(v)) = t.get_mut("command") {
+                                update_toml_string_preserving_decor(v, command);
+                            } else {
+                                t.insert("command", toml_edit::value(command));
+                            }
+                        }
+                        toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
+                            if let Some(v) = t.get_mut("command") {
+                                update_toml_string_preserving_decor(v, command);
+                            } else {
+                                t.insert("command", toml_edit::Value::from(command));
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    action = "updated";
+                }
+            },
+        },
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(ui))) => {
+            match ui.get_mut("status_line") {
+                None => {
+                    return Ok(format!(
+                        "skipped (inline ui table preserved in {})",
+                        config_path.display()
+                    ));
+                }
+                Some(toml_edit::Value::InlineTable(sl)) => match classify_grok_status_inline(sl) {
+                    GrokStatusOwnership::Foreign => {
+                        return Ok(format!(
+                            "skipped (existing ui.status_line preserved in {})",
+                            config_path.display()
+                        ));
+                    }
+                    GrokStatusOwnership::Owned(existing) => {
+                        if existing == command {
+                            return Ok("already configured".into());
+                        }
+                        if let Some(v) = sl.get_mut("command") {
+                            update_toml_string_preserving_decor(v, command);
+                        } else {
+                            sl.insert("command", toml_edit::Value::from(command));
+                        }
+                        action = "updated";
+                    }
+                },
+                Some(_) => {
+                    return Ok(format!(
+                        "skipped (existing ui.status_line preserved in {})",
+                        config_path.display()
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "`ui` in {} is not a TOML table",
+                config_path.display()
+            ));
+        }
+    }
+    let rendered = preserve_line_endings(&raw, doc.to_string());
+    rendered
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("Failed to validate updated {}: {e}", config_path.display()))?;
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    replace_file(config_path, &rendered, false)?;
+    Ok(format!("{action} in {}", config_path.display()))
+}
+
+pub fn remove_grok_status_line(config_path: &Path) -> bool {
+    if reject_dangling_symlink(config_path).is_err() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let mut removed = false;
+    let mut drop_ui = false;
+    let mut saved_comments: Vec<String> = Vec::new();
+    match doc.get_mut("ui") {
+        Some(toml_edit::Item::Table(ui)) => {
+            let mut drop_sl = false;
+            let mut sl_key_comments = Vec::new();
+            collect_table_key_comments(ui, "status_line", &mut sl_key_comments);
+            if let Some(sl_item) = ui.get_mut("status_line") {
+                if matches!(
+                    classify_grok_status_item(sl_item),
+                    GrokStatusOwnership::Owned(_)
+                ) {
+                    removed = true;
+                    match sl_item {
+                        toml_edit::Item::Table(t) => {
+                            let mut key_comments = Vec::new();
+                            collect_table_key_comments(t, "type", &mut key_comments);
+                            collect_table_key_comments(t, "command", &mut key_comments);
+                            t.remove("type");
+                            t.remove("command");
+                            if t.is_empty() {
+                                collect_comments(t.decor().prefix(), &mut saved_comments);
+                                collect_comments(t.decor().suffix(), &mut saved_comments);
+                                saved_comments.extend(key_comments);
+                                drop_sl = true;
+                            } else if let Some((mut first_k, _)) =
+                                t.iter_mut().find(|(_, i)| i.is_value())
+                            {
+                                prepend_comments_to_decor(first_k.leaf_decor_mut(), &key_comments);
+                            } else {
+                                saved_comments.extend(key_comments);
+                            }
+                        }
+                        toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
+                            let mut key_comments = Vec::new();
+                            collect_inline_key_comments(t, "type", &mut key_comments);
+                            collect_inline_key_comments(t, "command", &mut key_comments);
+                            t.remove("type");
+                            t.remove("command");
+                            if t.is_empty() {
+                                saved_comments.extend(sl_key_comments);
+                                saved_comments.extend(key_comments);
+                                drop_sl = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if drop_sl {
+                ui.remove("status_line");
+            }
+            if removed && ui.is_implicit() && ui.is_empty() {
+                drop_ui = true;
+            }
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(ui))) => {
+            let mut drop_sl = false;
+            if let Some(toml_edit::Value::InlineTable(sl)) = ui.get_mut("status_line") {
+                if matches!(
+                    classify_grok_status_inline(sl),
+                    GrokStatusOwnership::Owned(_)
+                ) {
+                    removed = true;
+                    collect_inline_key_comments(sl, "type", &mut saved_comments);
+                    collect_inline_key_comments(sl, "command", &mut saved_comments);
+                    sl.remove("type");
+                    sl.remove("command");
+                    if sl.is_empty() {
+                        drop_sl = true;
+                    }
+                }
+            }
+            if drop_sl {
+                collect_inline_key_comments(ui, "status_line", &mut saved_comments);
+                ui.remove("status_line");
+            }
+        }
+        _ => return false,
+    }
+    if !removed {
+        return false;
+    }
+    if drop_ui {
+        doc.remove("ui");
+    }
+    if !saved_comments.is_empty() {
+        let current = doc.to_string();
+        let trailing = doc.trailing().as_str().unwrap_or("");
+        let sep = if !current.is_empty() && !current.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let new_trailing = format!("{trailing}{sep}{}\n", saved_comments.join("\n"));
+        doc.set_trailing(new_trailing);
+    }
+    let mut rendered = doc.to_string();
+    if rendered.trim().is_empty() {
+        rendered.clear();
+    } else {
+        rendered = preserve_line_endings(&raw, rendered);
+    }
+    rendered.parse::<toml_edit::DocumentMut>().is_ok()
+        && replace_file(config_path, &rendered, false).is_ok()
 }
 
 fn antigravity_hooks_path(home: &Path) -> PathBuf {
@@ -1069,17 +1606,31 @@ pub fn run_setup(args: &[String]) -> Result<SetupResult, String> {
 
         if interactive && accounts.contains_key("Grok Build") {
             let hooks_path = home.join(".grok").join("hooks").join("quotabar.json");
+            let config_path = home.join(".grok").join("config.toml");
+            println!("Note: Grok Build's [ui.status_line] replaces its built-in status row (any existing custom status_line is preserved).");
             if prompt_yes_no(
                 &format!(
-                    "Configure Grok Build Stop hook to record runs in {}?",
-                    hooks_path.display()
+                    "Configure Grok Build Stop hook in {} and [ui.status_line] in {}?",
+                    hooks_path.display(),
+                    config_path.display()
                 ),
                 false,
             ) {
                 let cmd = format!("\"{}\" hook grok \"{}\"", exe.display(), data_dir.display());
-                match configure_stop_hook(&hooks_path, &cmd, GROK_HOOK) {
+                match configure_grok_stop_hook(&hooks_path, &cmd) {
                     Ok(msg) => println!("Grok Build hook: {msg}"),
                     Err(err) => eprintln!("Warning: could not configure Grok Build hook: {err}"),
+                }
+                let status_cmd = format!(
+                    "\"{}\" hook grok-status \"{}\"",
+                    exe.display(),
+                    data_dir.display()
+                );
+                match configure_grok_status_line(&config_path, &status_cmd) {
+                    Ok(msg) => println!("Grok Build status_line hook: {msg}"),
+                    Err(err) => {
+                        eprintln!("Warning: could not configure Grok Build status_line hook: {err}")
+                    }
                 }
             }
         }
@@ -1173,21 +1724,20 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
                 settings_path.display()
             );
         }
-        for (name, path, markers) in [
-            (
-                "Codex Stop",
-                home.join(".codex").join("hooks.json"),
-                CODEX_HOOK,
-            ),
-            (
-                "Grok Build Stop",
-                home.join(".grok").join("hooks").join("quotabar.json"),
-                GROK_HOOK,
-            ),
-        ] {
-            if remove_stop_hook(&path, markers) {
-                println!("Removed {name} hook from {}", path.display());
-            }
+        let codex_hooks = home.join(".codex").join("hooks.json");
+        if remove_stop_hook(&codex_hooks, CODEX_HOOK) {
+            println!("Removed Codex Stop hook from {}", codex_hooks.display());
+        }
+        let grok_hooks = home.join(".grok").join("hooks").join("quotabar.json");
+        if remove_grok_stop_hook(&grok_hooks) {
+            println!("Removed Grok Build Stop hook from {}", grok_hooks.display());
+        }
+        let grok_config = home.join(".grok").join("config.toml");
+        if remove_grok_status_line(&grok_config) {
+            println!(
+                "Removed Grok Build status_line hook from {}",
+                grok_config.display()
+            );
         }
         let path = antigravity_hooks_path(&home);
         if remove_antigravity_hook(&path) {
@@ -1600,11 +2150,370 @@ mod tests {
         assert!(!remove_stop_hook(&hooks, CODEX_HOOK));
         assert_eq!(load()["hooks"]["Stop"][0]["hooks"][0]["command"], "mine");
         assert_eq!(load()["hooks"]["Stop"].as_array().unwrap().len(), 1);
-        // Grok's dedicated file goes away with its only hook.
+        // Exact argv ownership checks reject wrappers, comments, extra flags, and foreign commands.
+        for owned in [
+            "quotabar hook grok-status",
+            "\"/usr/local/bin/quotabar\" hook grok-status \"/d\"",
+            "\"/path with spaces/quotabar\" hook grok-status \"/dir with spaces\"",
+            "\"C:\\Tools\\quotabar.exe\" hook grok-status \"C:\\Data\"",
+        ] {
+            assert!(is_owned_grok_command(owned, "grok-status"), "{owned}");
+            assert!(!is_owned_grok_command(owned, "grok"), "{owned}");
+        }
+        for foreign in [
+            "echo quotabar hook grok-status",
+            "my-custom-bar # quotabar hook grok-status",
+            "tee >(quotabar hook grok-status) | mine",
+            "~/quotabar-tools/bar.sh --hook grok",
+            "\"/usr/local/bin/quotabar\" hook grok-status \"/d\" --verbose",
+            "wrapper quotabar hook grok --extra",
+            "quotabar hook grok-status \"/d\" && true",
+            "quotabar hook grok-status $(id)",
+        ] {
+            assert!(!is_owned_grok_command(foreign, "grok-status"), "{foreign}");
+            assert!(!is_owned_grok_command(foreign, "grok"), "{foreign}");
+        }
+
+        // Grok's dedicated Stop hook file: exact ownership, preserves wrappers, updates moved paths, deletes when empty.
         let grok = dir.join("quotabar.json");
-        configure_stop_hook(&grok, "quotabar hook grok", GROK_HOOK).unwrap();
-        assert!(remove_stop_hook(&grok, GROK_HOOK));
+        let grok_cmd1 = "\"/usr/local/bin/quotabar\" hook grok \"/d\"";
+        let grok_cmd2 = "\"/moved/quotabar\" hook grok \"/new\"";
+        fs::write(
+            &grok,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"wrapper quotabar hook grok --extra"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(configure_grok_stop_hook(&grok, grok_cmd1)
+            .unwrap()
+            .contains("configured in"));
+        assert_eq!(
+            configure_grok_stop_hook(&grok, grok_cmd1).unwrap(),
+            "already configured"
+        );
+        assert!(configure_grok_stop_hook(&grok, grok_cmd2)
+            .unwrap()
+            .contains("updated in"));
+        let grok_val: Value = serde_json::from_str(&fs::read_to_string(&grok).unwrap()).unwrap();
+        assert_eq!(grok_val["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            grok_val["hooks"]["Stop"][1]["hooks"][0]["command"],
+            grok_cmd2
+        );
+        assert!(remove_grok_stop_hook(&grok));
+        assert!(!remove_grok_stop_hook(&grok));
+        let grok_after: Value = serde_json::from_str(&fs::read_to_string(&grok).unwrap()).unwrap();
+        assert_eq!(
+            grok_after["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "wrapper quotabar hook grok --extra"
+        );
+        fs::remove_file(&grok).unwrap();
+        configure_grok_stop_hook(&grok, grok_cmd1).unwrap();
+        assert!(remove_grok_stop_hook(&grok));
         assert!(!grok.exists());
+
+        // Grok status_line config in config.toml: format-preserving TOML, exact ownership, updates moved path.
+        let grok_cfg = dir.join("grok_config.toml");
+        let status_cmd = "\"/usr/local/bin/quotabar\" hook grok-status \"/d\"";
+        let status_cmd2 = "\"/moved/quotabar\" hook grok-status \"/new\"";
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd)
+            .unwrap()
+            .contains("configured in"));
+        assert_eq!(
+            configure_grok_status_line(&grok_cfg, status_cmd).unwrap(),
+            "already configured"
+        );
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd2)
+            .unwrap()
+            .contains("updated in"));
+        assert!(fs::read_to_string(&grok_cfg)
+            .unwrap()
+            .contains("/moved/quotabar"));
+        assert!(remove_grok_status_line(&grok_cfg));
+        assert!(grok_cfg.exists());
+        assert_eq!(fs::read_to_string(&grok_cfg).unwrap(), "");
+        assert!(!remove_grok_status_line(&grok_cfg));
+
+        // U1: Symlink whose target has only our block keeps the symlink, target mode, and empties the target.
+        #[cfg(unix)]
+        {
+            let target = dir.join("dotfiles.toml");
+            fs::write(&target, "").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            let link = dir.join("config_link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(configure_grok_status_line(&link, status_cmd)
+                .unwrap()
+                .contains("configured in"));
+            assert!(fs::read_to_string(&target)
+                .unwrap()
+                .contains("hook grok-status"));
+            assert!(remove_grok_status_line(&link));
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "");
+
+            // Dangling symlinks are refused without replacing them.
+            let dangling = dir.join("dangling.toml");
+            std::os::unix::fs::symlink(dir.join("missing.toml"), &dangling).unwrap();
+            assert!(configure_grok_status_line(&dangling, status_cmd).is_err());
+            assert!(!remove_grok_status_line(&dangling));
+            assert!(fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!dangling.exists());
+
+            let dangling_hook = dir.join("dangling_quotabar.json");
+            std::os::unix::fs::symlink(dir.join("missing.json"), &dangling_hook).unwrap();
+            assert!(configure_grok_stop_hook(&dangling_hook, grok_cmd1).is_err());
+            assert!(!remove_grok_stop_hook(&dangling_hook));
+            assert!(fs::symlink_metadata(&dangling_hook)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // Symlinked quotabar.json is emptied in-place without deleting the symlink.
+            let real_hooks = dir.join("real_hooks.json");
+            fs::write(&real_hooks, "{}\n").unwrap();
+            let link_hooks = dir.join("quotabar.json");
+            std::os::unix::fs::symlink(&real_hooks, &link_hooks).unwrap();
+            configure_grok_stop_hook(&link_hooks, grok_cmd1).unwrap();
+            assert!(remove_grok_stop_hook(&link_hooks));
+            assert!(fs::symlink_metadata(&link_hooks)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                serde_json::from_str::<Value>(&fs::read_to_string(&real_hooks).unwrap()).unwrap(),
+                json!({})
+            );
+            fs::remove_file(&link_hooks).unwrap();
+        }
+
+        // U2: Comments above, next to header, inside, and inline are preserved on uninstall and path update.
+        let post_edit = format!(
+            "[ui]\ntheme = \"d\"\n# compact_mode = true\n\n[ui.status_line] # header-note\n# inside-note\ntype = \"command\" # type-note\ncommand = {} # cmd-note\n",
+            serde_json::to_string(status_cmd).unwrap()
+        );
+        fs::write(&grok_cfg, &post_edit).unwrap();
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd2)
+            .unwrap()
+            .contains("updated in"));
+        let after_upd = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(after_upd.contains("/moved/quotabar"));
+        assert!(after_upd.contains("# cmd-note"), "{after_upd}");
+        assert!(remove_grok_status_line(&grok_cfg));
+        let after_rem = fs::read_to_string(&grok_cfg).unwrap();
+        for comment in [
+            "# compact_mode = true",
+            "# header-note",
+            "# inside-note",
+            "# type-note",
+            "# cmd-note",
+        ] {
+            assert!(
+                after_rem.contains(comment),
+                "missing {comment} in:\n{after_rem}"
+            );
+        }
+        assert!(!after_rem.contains("status_line"));
+        assert!(after_rem.parse::<toml_edit::DocumentMut>().is_ok());
+
+        // U2 regressions: comments survive when followed by dotted/implicit tables ([mcp_servers.github], [model.x], [[z.a]]),
+        // or a sub-table / dotted key under our block ([ui.status_line.x], z.a = 1), with no loss or duplication.
+        for (tail, expected_key) in [
+            ("\n[mcp_servers.github]\ncommand = \"gh-mcp\"\n", "gh-mcp"),
+            ("\n[model.x]\nid = \"m1\"\n", "m1"),
+            ("\n[[z.a]]\nk = 1\n", "k = 1"),
+        ] {
+            let doc_text = format!(
+                "[ui]\ntheme = \"d\"\n# compact_mode = true\n\n[ui.status_line] # hdr-note\ntype = \"command\" # ty-note\ncommand = {} # cm-note\n{tail}",
+                serde_json::to_string(status_cmd).unwrap()
+            );
+            fs::write(&grok_cfg, &doc_text).unwrap();
+            assert!(remove_grok_status_line(&grok_cfg), "{tail}");
+            let out = fs::read_to_string(&grok_cfg).unwrap();
+            assert!(out.parse::<toml_edit::DocumentMut>().is_ok(), "{out}");
+            assert!(!out.contains("status_line"), "{out}");
+            assert!(out.contains("theme = \"d\""), "{out}");
+            assert!(out.contains(expected_key), "{out}");
+            for c in [
+                "# compact_mode = true",
+                "# hdr-note",
+                "# ty-note",
+                "# cm-note",
+            ] {
+                assert_eq!(out.matches(c).count(), 1, "comment {c} in:\n{out}");
+            }
+        }
+        // Sub-table [ui.status_line.x] and dotted key z.a = 1 under our block: removes our keys, keeps sub-table/key and comments once.
+        for (extra, expected) in [
+            ("\n[ui.status_line.x]\nk = 1\n", "[ui.status_line.x]"),
+            ("z.a = 1\n", "z.a = 1"),
+        ] {
+            let sub_tbl = format!(
+                "[ui.status_line]\ntype = \"command\" # sub-ty\ncommand = {} # sub-cm\n{extra}",
+                serde_json::to_string(status_cmd).unwrap()
+            );
+            fs::write(&grok_cfg, &sub_tbl).unwrap();
+            assert!(remove_grok_status_line(&grok_cfg), "{extra}");
+            let sub_out = fs::read_to_string(&grok_cfg).unwrap();
+            assert!(
+                sub_out.parse::<toml_edit::DocumentMut>().is_ok(),
+                "{sub_out}"
+            );
+            assert!(!sub_out.contains("hook grok-status"), "{sub_out}");
+            assert!(sub_out.contains(expected), "{sub_out}");
+            assert_eq!(sub_out.matches("# sub-ty").count(), 1, "{sub_out}");
+            assert_eq!(sub_out.matches("# sub-cm").count(), 1, "{sub_out}");
+        }
+
+        // Comments-only file after removing sole owned block is preserved, never deleted.
+        let comments_only = format!(
+            "# top-only comment\n[ui.status_line]\ntype = \"command\"\ncommand = {}\n",
+            serde_json::to_string(status_cmd).unwrap()
+        );
+        fs::write(&grok_cfg, &comments_only).unwrap();
+        assert!(remove_grok_status_line(&grok_cfg));
+        assert!(grok_cfg.exists());
+        let co_after = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(co_after.contains("# top-only comment"), "{co_after}");
+        assert!(!co_after.contains("status_line"));
+        assert!(co_after.parse::<toml_edit::DocumentMut>().is_ok());
+
+        // Owned table with extra user key preserves extra key and removed-key comments.
+        let with_extra = format!(
+            "[ui.status_line]\ntype = \"command\" # keep-type\ncommand = {} # keep-cmd\npadding = 2\n",
+            serde_json::to_string(status_cmd).unwrap()
+        );
+        fs::write(&grok_cfg, &with_extra).unwrap();
+        assert!(remove_grok_status_line(&grok_cfg));
+        let ex_after = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(ex_after.contains("padding = 2"), "{ex_after}");
+        assert!(ex_after.contains("# keep-type"), "{ex_after}");
+        assert!(ex_after.contains("# keep-cmd"), "{ex_after}");
+        assert!(!ex_after.contains("hook grok-status"));
+        assert!(ex_after.parse::<toml_edit::DocumentMut>().is_ok());
+
+        // Mixed line endings (LF doc with one CRLF inside multiline string) do not convert LF lines to CRLF.
+        let mixed = "note = \"\"\"\r\ninner\n\"\"\"\n[ui]\ntheme = \"dark\"\n";
+        fs::write(&grok_cfg, mixed).unwrap();
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd)
+            .unwrap()
+            .contains("configured in"));
+        let mixed_after = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(mixed_after.contains("[ui]\ntheme = \"dark\"\n"));
+        assert!(!mixed_after.contains("[ui]\r\n"));
+
+        // Grok Stop hook checks exact type="command" and preserves entry matcher/note metadata.
+        let meta_hooks = dir.join("meta_hooks.json");
+        fs::write(
+            &meta_hooks,
+            json!({
+                "hooks": {
+                    "Stop": [
+                        {"hooks": [{"type": "prompt", "command": grok_cmd1}]},
+                        {"matcher": "*", "note": "keep", "hooks": [{"type": "command", "command": grok_cmd1}]}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(remove_grok_stop_hook(&meta_hooks));
+        let mh: Value = serde_json::from_str(&fs::read_to_string(&meta_hooks).unwrap()).unwrap();
+        assert_eq!(mh["hooks"]["Stop"][0]["hooks"][0]["type"], "prompt");
+        assert_eq!(mh["hooks"]["Stop"][1]["matcher"], "*");
+        assert_eq!(mh["hooks"]["Stop"][1]["note"], "keep");
+        assert_eq!(mh["hooks"]["Stop"][1]["hooks"], json!([]));
+
+        // Preserves comments, other sections, and CRLF line endings.
+        let base_toml = "# User Grok config\r\n[ui]\r\ntheme = \"dark\"\r\n\r\n# Above next table\r\n[other]\r\nx = 1\r\n";
+        fs::write(&grok_cfg, base_toml).unwrap();
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd)
+            .unwrap()
+            .contains("configured in"));
+        let with_status = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(with_status.parse::<toml_edit::DocumentMut>().is_ok());
+        assert!(with_status.contains("# Above next table"));
+        assert!(remove_grok_status_line(&grok_cfg));
+        assert!(!remove_grok_status_line(&grok_cfg));
+        let restored = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(restored.contains("# User Grok config\r\n"));
+        assert!(restored.contains("# Above next table\r\n[other]\r\nx = 1\r\n"));
+        assert!(!restored.contains("status_line"));
+
+        // Owned inline status_line under [ui] is updated on setup and removed cleanly on uninstall.
+        let owned_inline = format!(
+            "[ui]\ntheme = \"dark\"\nstatus_line = {{ type = \"command\", command = {} }}\n",
+            serde_json::to_string(status_cmd).unwrap()
+        );
+        fs::write(&grok_cfg, &owned_inline).unwrap();
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd2)
+            .unwrap()
+            .contains("updated in"));
+        assert!(remove_grok_status_line(&grok_cfg));
+        assert_eq!(
+            fs::read_to_string(&grok_cfg).unwrap(),
+            "[ui]\ntheme = \"dark\"\n"
+        );
+
+        // Multiline string containing fake [ui.status_line] is never altered by configure or remove.
+        let ml = "note = \"\"\"\nKEEP_MULTILINE\n[ui.status_line]\ntype = \"command\"\ncommand = \"/usr/bin/quotabar hook grok-status /tmp/not-real\"\n\"\"\"\n[ui]\ntheme = \"dark\"\n";
+        fs::write(&grok_cfg, ml).unwrap();
+        assert!(configure_grok_status_line(&grok_cfg, status_cmd)
+            .unwrap()
+            .contains("configured in"));
+        let ml_cfg = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(ml_cfg.contains("KEEP_MULTILINE\n[ui.status_line]\ntype = \"command\"\ncommand = \"/usr/bin/quotabar hook grok-status /tmp/not-real\""));
+        assert!(remove_grok_status_line(&grok_cfg));
+        let ml_after = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(ml_after.contains("KEEP_MULTILINE\n[ui.status_line]\ntype = \"command\"\ncommand = \"/usr/bin/quotabar hook grok-status /tmp/not-real\""));
+        assert!(ml_after.parse::<toml_edit::DocumentMut>().is_ok());
+
+        // B1/B2 adversarial cases: inline ui, escaped keys, arrays, wrappers, comments, extra flags -> fail-closed skip & never deleted.
+        for custom in [
+            "ui = { theme = \"dark\" }\n",
+            "ui = { status_line = { type = \"command\", command = \"mine\" } }\n",
+            "[ui.\"status\\u005fline\"]\ntype = \"command\"\ncommand = \"mine\"\n",
+            "[[ui.status_line]]\ntype = \"command\"\ncommand = \"mine\"\n",
+            "[ui.status_line]\ntype = \"command\"\ncommand = \"mine\" # was quotabar hook grok-status\n",
+            "[ui.status_line]\ntype = \"command\"\ncommand = \"tee >(quotabar hook grok-status) | mine\"\n",
+            "[ui.status_line]\ntype = \"command\"\ncommand = \"~/quotabar-tools/bar.sh --hook grok\"\n",
+            "[ui.status_line]\ntype = \"command\"\ncommand = \"echo quotabar hook grok-status\"\n",
+            "[ui.status_line]\ntype = \"command\"\ncommand = \"\\\"/usr/local/bin/quotabar\\\" hook grok-status \\\"/d\\\" --verbose\"\n",
+            "[ui]\nstatus_line = { type = \"command\", command = \"my-grok-bar\" }\n",
+            "ui.status_line.command = \"my-grok-bar\"\n",
+        ] {
+            fs::write(&grok_cfg, custom).unwrap();
+            assert!(
+                configure_grok_status_line(&grok_cfg, status_cmd)
+                    .unwrap()
+                    .contains("skipped"),
+                "{custom}"
+            );
+            assert_eq!(fs::read_to_string(&grok_cfg).unwrap(), custom, "{custom}");
+            assert!(!remove_grok_status_line(&grok_cfg), "{custom}");
+            assert_eq!(fs::read_to_string(&grok_cfg).unwrap(), custom, "{custom}");
+        }
+
+        // Invalid TOML or non-table `ui = 1`: configure returns Err, remove returns false, file untouched.
+        for invalid in ["[ui\nbroken", "ui = 1\n", "note = \"\"\"\nunclosed\n"] {
+            fs::write(&grok_cfg, invalid).unwrap();
+            assert!(
+                configure_grok_status_line(&grok_cfg, status_cmd).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(fs::read_to_string(&grok_cfg).unwrap(), invalid);
+            assert!(!remove_grok_status_line(&grok_cfg), "{invalid}");
+            assert_eq!(fs::read_to_string(&grok_cfg).unwrap(), invalid);
+        }
 
         // Antigravity names each hook and lists its handlers directly under the event.
         let agy = dir.join("agy.json");
