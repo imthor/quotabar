@@ -85,6 +85,7 @@ function Dashboard() {
   const c = useTheme();
   const [store, setStore] = useState(null), // What the phone keeps between launches.
     [problems, setProblems] = useState({}), // "offline" or "denied" per device address.
+    [phase, setPhase] = useState({}), // "ok" or "pending" per device, this session only.
     [time, tick] = useState(now),
     [page, setPage] = useState("quotas"),
     [tool, setTool] = useState(""),
@@ -94,7 +95,7 @@ function Dashboard() {
     [loading, setLoading] = useState(true),
     [runsFailed, setRunsFailed] = useState(false),
     [late, setLate] = useState(false);
-  const latest = useRef({ store: null, problems: {}, series: {} }),
+  const latest = useRef({ store: null, problems: {}, series: {}, phase: {} }),
     sources = useRef({}), // Runs per device address, before merging.
     times = useRef({ refresh: 0, runs: 0 }),
     running = useRef(null),
@@ -112,21 +113,41 @@ function Dashboard() {
     latest.current.store = { ...latest.current.store, updateMeta };
     native.save(JSON.stringify(latest.current.store));
   });
+  function markPhase(next) {
+    latest.current.phase = next;
+    setPhase(next);
+  }
   function refresh() {
     running.current ||= (async () => {
+      const waiting = { ...latest.current.phase };
+      let started = false;
+      for (const h of latest.current.store.hosts) {
+        if (waiting[h.url] === "ok") continue;
+        waiting[h.url] = "pending";
+        started = true;
+      }
+      if (started) markPhase(waiting);
       const { cache, failed } = await snapshots(latest.current.store.hosts);
       // A device may have been added or removed meanwhile.
       const { store, problems } = latest.current,
         merged = { ...store.cache },
-        trouble = { ...problems };
+        trouble = { ...problems },
+        done = { ...latest.current.phase };
       for (const h of store.hosts) {
         if (cache[h.url]) {
           merged[h.url] = cache[h.url];
           delete trouble[h.url];
-        } else if (failed[h.url]) trouble[h.url] = failed[h.url];
+          done[h.url] = "ok";
+        } else if (failed[h.url]) {
+          trouble[h.url] = failed[h.url];
+          delete done[h.url];
+        }
       }
+      for (const url of Object.keys(done))
+        if (!store.hosts.some((h) => h.url === url)) delete done[url];
       latest.current.problems = trouble;
       times.current.refresh = now();
+      markPhase(done);
       setProblems(trouble);
       setLoading(false);
       tick(now());
@@ -289,6 +310,9 @@ function Dashboard() {
       hosts = latest.current.store.hosts.filter((x) => x.url !== "sample");
     delete sources.current.sample;
     times.current = { refresh: now(), runs: 0 };
+    const checked = { ...latest.current.phase, [h.url]: "ok" };
+    delete checked.sample;
+    markPhase(checked);
     setLoading(false);
     commit({
       hosts: [...hosts, h],
@@ -303,6 +327,9 @@ function Dashboard() {
     delete sources.current[h.url];
     forgetToken(h.id);
     delete latest.current.problems[h.url];
+    const left = { ...latest.current.phase };
+    delete left[h.url];
+    markPhase(left);
     times.current.runs = 0;
     const keys = new Set(
       collect(hosts, cache, {}).flatMap((r) => r.windows.map((w) => w.key)),
@@ -428,6 +455,7 @@ function Dashboard() {
               hosts={store.hosts}
               name={name}
               problems={problems}
+              phase={phase}
               onAdd={add}
               onRemove={remove}
               onSample={() => {

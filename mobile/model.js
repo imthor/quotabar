@@ -132,13 +132,88 @@ const resets = (w) =>
     : w.reset
       ? "Resets in " + span(w.reset - now())
       : "";
-function readout(w) {
-  if (passed(w)) return "Reset since last update";
-  return (
-    percent(w.left) +
-    " left" +
-    (w.reset ? ", resets in " + span(w.reset - now()) : "")
+// What one limit can honestly say. A missing number is not availability.
+// A stored number from an unknown check stays visible and is not called current.
+function windowFact(w) {
+  if (!w)
+    return {
+      kind: "unknown",
+      text: "Not reported",
+      percent: "–",
+      bar: null,
+      reset: "",
+    };
+  if (passed(w))
+    return {
+      kind: "old",
+      text: "Reset since last update",
+      percent: "–",
+      bar: null,
+      reset: "",
+    };
+  if (w.left == null)
+    return {
+      kind: "unknown",
+      text: "Not reported",
+      percent: "–",
+      bar: null,
+      reset: "",
+    };
+  if (w.state === "unknown")
+    return {
+      kind: "unknown",
+      text: "Unknown",
+      percent: percent(w.left),
+      bar: w.left,
+      reset: "",
+    };
+  // Exact clock only while this measurement is still current.
+  const reset = w.reset ? "Resets at " + clock(w.reset) : "";
+  if (w.left <= 0)
+    return { kind: "out", text: "Out", percent: percent(w.left), bar: 0, reset };
+  if (w.left <= 20)
+    return {
+      kind: "low",
+      text: "Low · usable",
+      percent: percent(w.left),
+      bar: w.left,
+      reset,
+    };
+  return {
+    kind: "ready",
+    text: "Ready",
+    percent: percent(w.left),
+    bar: w.left,
+    reset,
+  };
+}
+// Worst known limit on the row. Out, then low, then anything reported that is
+// expired or unknown. A column this tool does not report is absent and ignored.
+function lineStatus(windows) {
+  const facts = (windows || []).filter((w) => w).map(windowFact);
+  if (!facts.length) return { kind: "unknown", text: "Not reported" };
+  if (facts.some((f) => f.kind === "out")) return { kind: "out", text: "Out" };
+  if (facts.some((f) => f.kind === "low"))
+    return { kind: "low", text: "Low · usable" };
+  const unsettled = facts.some(
+    (f) => f.kind === "old" || f.kind === "unknown",
   );
+  if (facts.some((f) => f.kind === "ready") && !unsettled)
+    return { kind: "ready", text: "Ready" };
+  if (facts.every((f) => f.text === "Not reported"))
+    return { kind: "unknown", text: "Not reported" };
+  if (
+    facts.some((f) => f.kind === "old") &&
+    facts.every((f) => f.kind === "old" || f.text === "Not reported")
+  )
+    return { kind: "old", text: "Reset since last update" };
+  return { kind: "unknown", text: "Unknown" };
+}
+function readout(w) {
+  const f = windowFact(w);
+  if (f.kind === "old" || f.percent === "–") return f.text;
+  if (f.kind === "unknown") return f.percent + " last reported, " + f.text;
+  return [f.percent + " left", f.text, f.reset].filter(Boolean).join(", ");
 }
 
 // Every tool on every device, from the last snapshot of each.
@@ -163,20 +238,34 @@ const columnNames = (list) => [
       .map(label),
   ),
 ];
-// One line per tool, or per model pool when a tool reports several.
+// One line per model pool. A "*" window limits every pool, as in evaluate() and
+// the CLI, so each model line includes it. The shared line is named when models
+// are listed too.
 function lines(rows) {
   return rows.flatMap((r) => {
-    const pools = [...new Set(r.windows.map((w) => w.pool))];
-    if (!pools.length) return { r, windows: [], name: "", key: "" };
-    return pools.map((pool, i) => ({
-      r,
-      windows: r.windows
+    const seen = [...new Set(r.windows.map((w) => w.pool))];
+    if (!seen.length) return { r, windows: [], name: "", key: "" };
+    const pools = [
+      ...seen.filter((p) => p !== "*"),
+      ...seen.filter((p) => p === "*"),
+    ];
+    const shared = r.windows.filter((w) => w.pool === "*");
+    const named = pools.length > 1;
+    return pools.map((pool, i) => {
+      const own = r.windows
         .filter((w) => w.pool === pool)
-        .sort((a, b) => minutes(a) - minutes(b)),
-      name: pools.length > 1 && !plain(pool) ? pool : "",
-      repeat: i > 0,
-      key: key(r.provider, r.account, pool),
-    }));
+        .sort((a, b) => minutes(a) - minutes(b));
+      return {
+        r,
+        windows:
+          pool === "*"
+            ? own
+            : [...own, ...shared].sort((a, b) => minutes(a) - minutes(b)),
+        name: pool === "*" && named ? "Shared" : named && !plain(pool) ? pool : "",
+        repeat: i > 0,
+        key: key(r.provider, r.account, pool),
+      };
+    });
   });
 }
 function headline(rows) {
@@ -208,6 +297,44 @@ function note(r) {
       : "No data yet";
   const age = now() - r.observed;
   return age > 660 ? `Updated ${span(age)} ago` : "";
+}
+// Health of one paired device for this session. `phase` is "ok" only after a
+// check succeeded in this session, or "pending" while that check is still running.
+// A snapshot kept from an earlier session is not a successful check.
+function deviceHealth(url, problem, phase) {
+  if (problem === "denied")
+    return {
+      kind: "denied",
+      title: "Token rejected",
+      detail: "Remove this device, then add it again.",
+    };
+  if (problem === "offline")
+    return {
+      kind: "offline",
+      title: "Offline",
+      detail:
+        url === "sample"
+          ? "Sample data is not available."
+          : url
+            ? "Check Tailscale and the computer."
+            : "Check that QuotaBar is running on this computer.",
+    };
+  if (phase === "ok")
+    return { kind: "ok", title: "Last check succeeded", detail: "" };
+  if (phase === "pending")
+    return { kind: "pending", title: "Checking", detail: "" };
+  return { kind: "unknown", title: "Not checked yet", detail: "" };
+}
+function deviceSummary(kinds) {
+  const n = kinds.length,
+    attention = kinds.filter((k) => k !== "ok" && k !== "pending").length,
+    count = plural(n, "device");
+  if (!attention) return count;
+  return (
+    count +
+    " · " +
+    (attention === 1 ? "1 needs attention" : attention + " need attention")
+  );
 }
 // Move each reminder to its window's next reset, and list the alarms to set.
 // With `muted`, every used window not in it gets a reminder.
@@ -329,10 +456,12 @@ function usage(runs, { weeks, tool, day }) {
     byDay = {},
     hours = Array(24).fill(0),
     models = new Map();
-  let total = 0;
+  let total = 0,
+    dayCount = day ? 0 : null;
   for (const r of runs || []) {
     if (tool && tool !== account(r)) continue;
-    const m = key(r.provider, r.model);
+    const name = r.model || "",
+      m = key(r.provider, name);
     for (let i = 0; i < r.runs.length; i += 2) {
       const d = new Date(r.runs[i] * 900000),
         n = r.runs[i + 1];
@@ -341,9 +470,14 @@ function usage(runs, { weeks, tool, day }) {
       total += n;
       byDay[k] = (byDay[k] || 0) + n;
       if (day && day !== k) continue;
+      if (day) dayCount += n;
       hours[d.getHours()] += n;
-      if (r.model)
-        models.set(m, { ...r, count: (models.get(m)?.count || 0) + n });
+      // An empty model is still a recorded run. Grok often has no model name.
+      models.set(m, {
+        ...r,
+        model: name,
+        count: (models.get(m)?.count || 0) + n,
+      });
     }
   }
   // Compare with a busy day rather than the busiest, so one outlier does not fade the rest.
@@ -360,15 +494,18 @@ function usage(runs, { weeks, tool, day }) {
       key: k,
       date: d,
       shade: n && Math.min(4, Math.ceil((4 * n) / high)),
-      text: `${plural(n, "run")} on ${monthDay(d)}`,
+      text: `${plural(n, "run")} on ${d.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" })}`,
     });
   }
   return {
     total,
+    dayCount,
     days,
     hours,
     models: [...models.values()].sort(
-      (a, b) => b.count - a.count || a.model.localeCompare(b.model),
+      (a, b) =>
+        b.count - a.count ||
+        String(a.model).localeCompare(String(b.model)),
     ),
   };
 }
@@ -441,6 +578,8 @@ if (typeof module !== "undefined")
     clock,
     collect,
     columnNames,
+    deviceHealth,
+    deviceSummary,
     evaluate,
     fetchRuns,
     headline,
@@ -449,6 +588,7 @@ if (typeof module !== "undefined")
     label,
     latest,
     level,
+    lineStatus,
     lines,
     mergeBuckets,
     mergeRuns,
@@ -470,4 +610,5 @@ if (typeof module !== "undefined")
     split,
     ticks,
     usage,
+    windowFact,
   };

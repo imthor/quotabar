@@ -1,4 +1,4 @@
-import React, { createContext, useContext } from "react";
+import React, { createContext, useContext, useState } from "react";
 import { Image, Pressable, Switch, Text, View } from "react-native";
 
 // The same colours as web/style.css.
@@ -12,6 +12,7 @@ export const palettes = {
     accent: "#7250af",
     onAccent: "#ffffff",
     green: "#097746",
+    amber: "#8a5a00",
     red: "#bc333d",
   },
   dark: {
@@ -23,6 +24,7 @@ export const palettes = {
     accent: "#b79be9",
     onAccent: "#1b1230",
     green: "#7cdeb1",
+    amber: "#f0c14a",
     red: "#ff8689",
   },
 };
@@ -160,6 +162,60 @@ export const Late = ({ onAllow }) => (
     <Link label="Allow exact alarms" onPress={onAllow} />
   </View>
 );
+// A compact labelled menu. The closed control shows the current choice.
+export function Menu({ label, items, value, onChange }) {
+  const c = useTheme(),
+    [open, setOpen] = useState(false),
+    current = items.find(([id]) => id === value)?.[1] || "";
+  return (
+    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+      <Small>{label}</Small>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${label}, ${current}`}
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen((v) => !v)}
+        style={{
+          minHeight: 44,
+          paddingHorizontal: 12,
+          borderRadius: 8,
+          backgroundColor: c.line,
+          ...row,
+          justifyContent: "space-between",
+        }}
+      >
+        <Txt>{current}</Txt>
+        <Txt accessibilityElementsHidden importantForAccessibility="no">
+          {open ? "▴" : "▾"}
+        </Txt>
+      </Pressable>
+      {open &&
+        items.map(([id, text]) => {
+          const on = id === value;
+          return (
+            <Pressable
+              key={String(id)}
+              accessibilityRole="menuitem"
+              accessibilityState={{ selected: on }}
+              onPress={() => {
+                setOpen(false);
+                onChange(id);
+              }}
+              style={{
+                minHeight: 44,
+                paddingHorizontal: 12,
+                borderRadius: 8,
+                justifyContent: "center",
+                backgroundColor: on ? c.hover : "transparent",
+              }}
+            >
+              <Txt bold={on}>{text}</Txt>
+            </Pressable>
+          );
+        })}
+    </View>
+  );
+}
 // One choice from a few, such as a range or a tool.
 export function Choices({ items, value, onChange }) {
   const c = useTheme();

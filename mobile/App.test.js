@@ -117,8 +117,10 @@ test("sample data: quotas, history, reminders, activity", async () => {
   await tap("Explore sample data");
   expect(has("Codex is out until")).toBe(true);
   expect(has("76%")).toBe(true);
+  expect(has("Low · usable")).toBe(true);
+  expect(has("Not reported")).toBe(true);
   await tap("Codex");
-  expect(has("resets in")).toBe(true);
+  expect(has("Resets at")).toBe(true);
   await tap("24 hours");
   expect(has("No history")).toBe(false);
   await tap("Notify me when it resets");
@@ -142,15 +144,19 @@ test("sample data: quotas, history, reminders, activity", async () => {
   await tap("Activity");
   expect(has("runs in the last 12 weeks")).toBe(true);
   expect(has("By model")).toBe(true);
+  await tap("12 weeks");
   await tap("1 year");
   expect(has("in the last year")).toBe(true);
+  await tap("All tools");
   await tap("Codex");
   expect(has("Opus")).toBe(false);
   const day = view.root.findAll(
     (n) => / runs? on /.test(n.props.accessibilityLabel) && n.props.onPress,
   )[0];
   await settle(() => day.props.onPress());
-  expect(has("By hour on")).toBe(true);
+  expect(has("Selected day")).toBe(true);
+  expect(has("By hour")).toBe(true);
+  expect(has("By hour on")).toBe(false);
   await tap("Show all days");
   await tap("Devices");
   await tap("Remove");
@@ -208,10 +214,176 @@ test("data from version 0.1.0 opens, and an offline device keeps its quotas", as
   expect(has("Can't load runs")).toBe(true);
 });
 
+test("an expired limit stays unknown and an absent limit stays ready", async () => {
+  const observed = Math.floor(Date.now() / 1000);
+  const row = (provider, windows) => ({
+    provider,
+    account: "Work",
+    status: "ok",
+    observed,
+    windows,
+  });
+  const snap = {
+    schema: 1,
+    host: "Studio",
+    time: observed,
+    data: [
+      row("Codex", [
+        {
+          pool: "default",
+          id: "short",
+          label: "short",
+          minutes: 300,
+          left: 80,
+          reset: observed - 60,
+        },
+        {
+          pool: "default",
+          id: "weekly",
+          label: "weekly",
+          minutes: 10080,
+          left: 60,
+          reset: observed + 86400,
+        },
+      ]),
+      row("Grok Build", [
+        {
+          pool: "default",
+          id: "weekly",
+          label: "weekly",
+          minutes: 10080,
+          left: 60,
+          reset: observed + 86400,
+        },
+      ]),
+    ],
+  };
+  global.fetch = jest.fn(async (address) => {
+    if (!String(address).startsWith(url)) return release;
+    const path = String(address).split("/api/v1/")[1];
+    requests.push(path);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => (path?.startsWith("snapshot") ? snap : sample(path)),
+    };
+  });
+  await open({ hosts: [{ url, id: "quota.1" }] });
+  const shown = all().filter(Boolean).join(" | ");
+  expect(shown).toContain("Grok Build is ready");
+  expect(shown).not.toContain("All tools are ready");
+  expect(shown).not.toContain("No recent data");
+  expect(shown).toMatch(
+    /Codex \| Unknown \| – \| Reset since last update \| 60%/,
+  );
+  expect(shown).toMatch(/Grok Build \| Ready \| – \| Not reported \| 60%/);
+});
+
+test("a shared limit counts on every model row", async () => {
+  const observed = Math.floor(Date.now() / 1000);
+  const win = (pool, id, minutes, left, reset) => ({
+    pool,
+    id,
+    label: id,
+    minutes,
+    left,
+    reset,
+  });
+  const tool = (provider, sharedLeft, sharedReset, gemini, claude) => ({
+    provider,
+    account: "Work",
+    status: "ok",
+    observed,
+    windows: [
+      win("*", "weekly", 10080, sharedLeft, sharedReset),
+      win("Gemini", "short", 300, gemini, observed + 3600),
+      win("Claude", "short", 300, claude, observed + 3600),
+    ],
+  });
+  const snap = {
+    schema: 1,
+    host: "Studio",
+    time: observed,
+    data: [
+      tool("Spent", 0, observed + 86400, 80, 70),
+      tool("Stale", 50, observed - 60, 80, 70),
+      tool("Tight", 10, observed + 86400, 80, 70),
+      tool("Open", 60, observed + 86400, 80, 70),
+      tool("Mixed", 60, observed + 86400, 0, 80),
+    ],
+  };
+  global.fetch = jest.fn(async (address) => {
+    if (!String(address).startsWith(url)) return release;
+    const path = String(address).split("/api/v1/")[1];
+    requests.push(path);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => (path?.startsWith("snapshot") ? snap : sample(path)),
+    };
+  });
+  await open({ hosts: [{ url, id: "quota.1" }] });
+  const shown = all().filter(Boolean).join(" | ");
+  expect(shown).toContain("Spent is out until");
+  expect(shown).toContain("Spent | Gemini | Out | 80%");
+  expect(shown).toContain("Claude | Out | 70%");
+  expect(shown).toContain("Shared | Out |");
+  expect(shown).toContain("Stale | Gemini | Unknown | 80%");
+  expect(shown).toContain("Claude | Unknown | 70%");
+  expect(shown).toContain("Shared | Reset since last update |");
+  expect(shown).toContain("Tight | Gemini | Low · usable | 80%");
+  expect(shown).toContain("Claude | Low · usable | 70%");
+  expect(shown).toContain("Shared | Low · usable |");
+  expect(shown).toContain("Open | Gemini | Ready | 80%");
+  expect(shown).toContain("Claude | Ready | 70%");
+  expect(shown).toContain("Shared | Ready |");
+  expect(shown).toContain("Mixed | Gemini | Out | 0%");
+  expect(shown).toContain("Claude | Ready | 80%");
+  expect(shown).not.toContain("All tools are ready");
+});
+
+test("a cached snapshot is not a successful check until this session finishes", async () => {
+  let finish;
+  const gate = new Promise((resolve) => {
+    finish = resolve;
+  });
+  let seen = false;
+  global.fetch = jest.fn(async (address) => {
+    if (!String(address).startsWith(url)) return release;
+    seen = true;
+    await gate;
+    return { ok: false, status: 500, json: async () => ({}) };
+  });
+  native.load = async () =>
+    JSON.stringify({
+      hosts: [{ url, id: "quota.1" }],
+      cache: {
+        [url]: { ...sample("snapshot"), host: "Studio" },
+      },
+    });
+  await act(async () => {
+    view = create(<App />);
+    await Promise.resolve();
+  });
+  for (let i = 0; i < 20 && !seen; i++) await Promise.resolve();
+  await tap("Devices");
+  expect(has("Last check succeeded")).toBe(false);
+  expect(has("Checking")).toBe(true);
+  expect(has("needs attention")).toBe(false);
+  finish();
+  await act(async () => {
+    await gate;
+  });
+  expect(has("Offline")).toBe(true);
+  expect(has("Last check succeeded")).toBe(false);
+  expect(has("Check Tailscale and the computer.")).toBe(true);
+  expect(has("1 device · 1 needs attention")).toBe(true);
+});
+
 test("updates are found, downloaded once and handed to Android", async () => {
   await open();
   await tap("Settings");
-  expect(has("Version 0.3.2")).toBe(true);
+  expect(has("Version 0.3.3")).toBe(true);
   await tap("Check for updates");
   expect(has("You have the latest version")).toBe(true);
   release = { ok: true, status: 200, json: async () => manifest };

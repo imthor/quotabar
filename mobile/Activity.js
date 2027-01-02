@@ -3,16 +3,15 @@ import { Pressable, ScrollView, View, useWindowDimensions } from "react-native";
 import {
   account,
   hourName,
-  monthDay,
   monthNames,
   plural,
   usage,
 } from "./model";
 import {
-  Choices,
   Heading,
   Icon,
   Link,
+  Menu,
   PADDING,
   Small,
   Subheading,
@@ -45,7 +44,9 @@ function Calendar({ days, weeks, day, onDay }) {
   const c = useTheme(),
     { width } = useWindowDimensions(),
     size =
-      weeks === 12 ? (Math.min(width, 480) - 2 * PADDING + GAP) / 12 - GAP : 18,
+      weeks === 12
+        ? (Math.min(width, 480) - 2 * PADDING - 18 + GAP) / 12 - GAP
+        : 18,
     step = size + GAP,
     shades = [
       c.line,
@@ -56,16 +57,33 @@ function Calendar({ days, weeks, day, onDay }) {
     ],
     scroll = useRef(null);
   return (
-    <ScrollView
-      horizontal
-      ref={scroll}
-      showsHorizontalScrollIndicator={false}
-      onContentSizeChange={() =>
-        scroll.current?.scrollToEnd({ animated: false })
-      }
-      style={{ marginHorizontal: -PADDING }}
-      contentContainerStyle={{ paddingHorizontal: PADDING }}
-    >
+    <View style={{ ...row, alignItems: "flex-start" }}>
+      <View
+        accessible={false}
+        importantForAccessibility="no-hide-descendants"
+        accessibilityElementsHidden
+        style={{ width: 14, marginRight: 4 }}
+      >
+        <View style={{ height: 20 }} />
+        {["S", "M", "T", "W", "T", "F", "S"].map((letter, i) => (
+          <Small
+            key={letter + i}
+            size={11}
+            style={{ height: step, lineHeight: size, textAlign: "center" }}
+          >
+            {letter}
+          </Small>
+        ))}
+      </View>
+      <ScrollView
+        horizontal
+        ref={scroll}
+        showsHorizontalScrollIndicator={false}
+        onContentSizeChange={() =>
+          scroll.current?.scrollToEnd({ animated: false })
+        }
+        style={{ flexGrow: 0 }}
+      >
       <View style={{ width: weeks * step - GAP }}>
         <View style={{ height: 20 }}>
           {monthNames(days).map(([column, text]) => (
@@ -99,7 +117,8 @@ function Calendar({ days, weeks, day, onDay }) {
           ))}
         </View>
       </View>
-    </ScrollView>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -110,7 +129,7 @@ export function Activity({ runs, failed }) {
     [day, setDay] = useState(""),
     [more, setMore] = useState(false);
   const pick = useCallback((id) => setDay((old) => (old === id ? "" : id)), []);
-  const { total, days, hours, models } = useMemo(
+  const { total, dayCount, days, hours, models } = useMemo(
     () => usage(runs, { weeks, tool, day }),
     [runs, weeks, tool, day],
   );
@@ -130,7 +149,8 @@ export function Activity({ runs, failed }) {
       tools.filter(([, x]) => x.provider === r.provider).length > 1,
     most = Math.max(1, ...hours),
     picked = days.find((d) => d.key === day),
-    on = picked ? " on " + monthDay(picked.date) : "",
+    shown = day ? dayCount || 0 : total,
+    peak = hours.reduce((best, n, i) => (n > hours[best] ? i : best), 0),
     visible = more ? models : models.slice(0, 6);
   return (
     <View style={{ gap: 16 }}>
@@ -139,42 +159,92 @@ export function Activity({ runs, failed }) {
           ? `${plural(total, "run")} in the last ${weeks === 12 ? "12 weeks" : "year"}`
           : "Loading runs"}
       </Heading>
-      <Choices
-        items={[
-          [12, "12 weeks"],
-          [53, "1 year"],
-        ]}
-        value={weeks}
-        onChange={(n) => {
-          setWeeks(n);
-          setDay("");
-        }}
-      />
-      {tools.length > 1 && (
-        <Choices
+      <View style={{ ...row, gap: 12, alignItems: "flex-start" }}>
+        <Menu
+          label="Range"
           items={[
-            ["", "All tools"],
-            ...tools.map(([id, r]) => [
-              id,
-              r.provider + (several(r) ? ` (${r.account})` : ""),
-            ]),
+            [12, "12 weeks"],
+            [53, "1 year"],
           ]}
-          value={tool}
-          onChange={setTool}
+          value={weeks}
+          onChange={(n) => {
+            setWeeks(n);
+            setDay("");
+          }}
         />
-      )}
-      <Calendar key={weeks} days={days} weeks={weeks} day={day} onDay={pick} />
-      <View style={{ ...row, minHeight: 44, justifyContent: "space-between" }}>
-        <Subheading>By hour{on}</Subheading>
-        {!!day && <Link label="Show all days" onPress={() => setDay("")} />}
+        {tools.length > 1 && (
+          <Menu
+            label="Tool"
+            items={[
+              ["", "All tools"],
+              ...tools.map(([id, r]) => [
+                id,
+                r.provider + (several(r) ? ` (${r.account})` : ""),
+              ]),
+            ]}
+            value={tool}
+            onChange={setTool}
+          />
+        )}
       </View>
+      <Calendar key={weeks} days={days} weeks={weeks} day={day} onDay={pick} />
+      <View style={{ ...row, justifyContent: "space-between" }}>
+        <Small>Less</Small>
+        {[0, 1, 2, 3, 4].map((n) => (
+          <View
+            key={n}
+            style={{
+              width: 12,
+              height: 12,
+              backgroundColor:
+                n === 0
+                  ? c.line
+                  : n === 4
+                    ? c.accent
+                    : c.accent + ["40", "80", "bf"][n - 1],
+            }}
+          />
+        ))}
+        <Small>More</Small>
+        <View style={{ flex: 1 }} />
+        <Small>Tap a day</Small>
+      </View>
+      {!!picked && (
+        <View
+          style={{
+            ...row,
+            justifyContent: "space-between",
+            gap: 12,
+            minHeight: 64,
+            padding: 12,
+            borderWidth: 1,
+            borderColor: c.line,
+            borderRadius: 12,
+          }}
+        >
+          <View style={{ flex: 1 }}>
+            <Small>
+              Selected day ·{" "}
+              {picked.date.toLocaleDateString([], {
+                weekday: "short",
+                month: "short",
+                day: "numeric",
+              })}
+            </Small>
+            <Txt size={22} bold>
+              {plural(dayCount || 0, "run")}
+            </Txt>
+          </View>
+          <Link label="Show all days" onPress={() => setDay("")} />
+        </View>
+      )}
+      <Subheading>By hour</Subheading>
       <View>
         <View
           accessible
+          accessibilityRole="image"
           accessibilityLabel={
-            total
-              ? `Busiest around ${hourName(hours.indexOf(most))}`
-              : "No runs"
+            shown ? `Busiest around ${hourName(peak)}` : "No runs"
           }
           style={{ ...row, height: 90, alignItems: "flex-end", gap: 2 }}
         >
@@ -183,8 +253,8 @@ export function Activity({ runs, failed }) {
               key={h}
               style={{
                 flex: 1,
-                height: Math.max(1, (90 * n) / most),
-                backgroundColor: n ? c.accent : c.line,
+                height: n ? (90 * n) / most : 0,
+                backgroundColor: n ? c.accent : "transparent",
               }}
             />
           ))}
@@ -199,11 +269,13 @@ export function Activity({ runs, failed }) {
       </View>
       {models.length > 0 && (
         <View style={{ gap: 12, marginTop: 8 }}>
-          <Subheading>By model{on}</Subheading>
+          <Subheading>By model</Subheading>
           {visible.map((m) => (
-            <View key={m.provider + m.model} style={{ ...row, gap: 12 }}>
+            <View key={m.provider + "\0" + m.model} style={{ ...row, gap: 12 }}>
               <Icon name={m.provider} size={20} />
-              <Txt style={{ flex: 1 }}>{m.model}</Txt>
+              <Txt style={{ flex: 1, flexShrink: 1 }}>
+                {m.model || "Model not reported"}
+              </Txt>
               <Txt color={c.sub}>{plural(m.count, "run")}</Txt>
             </View>
           ))}

@@ -20,6 +20,7 @@ public class Widget extends AppWidgetProvider {
       SUB = {0xff59666e, 0xffabb4b9},
       LINE = {0xffe6eaec, 0xff2b3135},
       GREEN = {0xff097746, 0xff7cdeb1},
+      AMBER = {0xff8a5a00, 0xfff0c14a},
       RED = {0xffbc333d, 0xffff8689};
   // Heights in dp, as in the layouts. Android accepts at most 16 sizes.
   private static final int EDGES = 38, LINE_HEIGHT = 16, SMALL = 30, LARGE = 62, WIDE = 200, MOST = 7;
@@ -145,7 +146,10 @@ public class Widget extends AppWidgetProvider {
         level = "old";
         left = 0;
       }
-      int[] tone = level.equals("old") ? SUB : level.isEmpty() ? GREEN : RED;
+      int[] tone =
+          level.equals("old")
+              ? SUB
+              : level.equals("low") ? AMBER : level.isEmpty() ? GREEN : RED;
       int logo = logo(data.getString("provider"));
       if (logo != 0) v.setImageViewResource(R.id.logo, logo);
       color(v, R.id.logo, "setColorFilter", INK);

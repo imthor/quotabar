@@ -4,8 +4,10 @@ import {
   TextInput,
   View,
   requireNativeComponent,
+  useWindowDimensions,
 } from "react-native";
 import { parsePairingCode } from "./data";
+import { deviceHealth, deviceSummary } from "./model";
 import {
   Button,
   Code,
@@ -145,48 +147,85 @@ function AddDevice({ onAdd }) {
   );
 }
 
-export function Devices({ hosts, name, problems, onAdd, onRemove, onSample }) {
-  const c = useTheme();
-  return (
-    <View style={{ gap: 32 }}>
-      {hosts.length > 0 && (
-        <View style={{ gap: 8 }}>
-          <Heading>Devices</Heading>
-          {hosts.map((h) => (
-            <View key={h.url} style={{ ...row, gap: 12, minHeight: 56 }}>
-              <View style={{ flex: 1 }}>
-                <Txt bold>{name(h)}</Txt>
-                {name(h) !== h.url && h.url !== "sample" && (
-                  <Small>{h.url}</Small>
-                )}
-                {!!problems[h.url] && (
-                  <Small color={c.red}>
-                    {problems[h.url] === "denied"
-                      ? "Token rejected. Remove this device and add it again."
-                      : "Offline"}
-                  </Small>
-                )}
+export function Devices({
+  hosts,
+  name,
+  problems,
+  phase,
+  onAdd,
+  onRemove,
+  onSample,
+}) {
+  const c = useTheme(),
+    { width } = useWindowDimensions(),
+    wide = hosts.length > 0 && width >= 720,
+    health = (h) => deviceHealth(h.url, problems[h.url], phase?.[h.url]),
+    tone = (kind) =>
+      ({ ok: c.green, offline: c.amber, denied: c.red })[kind] || c.sub;
+  const list = hosts.length > 0 && (
+    <View style={{ flex: 1, gap: 8 }}>
+      <Heading>Devices</Heading>
+      <Small>{deviceSummary(hosts.map((h) => health(h).kind))}</Small>
+      {hosts.map((h) => {
+        const info = health(h);
+        return (
+          <View key={h.url} style={{ ...row, gap: 12, minHeight: 56 }}>
+            <View style={{ flex: 1 }}>
+              <Txt bold>{name(h)}</Txt>
+              {name(h) !== h.url && h.url !== "sample" && (
+                <Small>{h.url}</Small>
+              )}
+              <View style={{ ...row, gap: 6, marginTop: 2 }}>
+                <View
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: tone(info.kind),
+                  }}
+                />
+                <Small color={tone(info.kind)}>{info.title}</Small>
               </View>
-              <Link
-                label="Remove"
-                hint={"Remove " + name(h)}
-                onPress={() => onRemove(h)}
-              />
+              {!!info.detail && <Small>{info.detail}</Small>}
             </View>
-          ))}
-        </View>
+            <Link
+              label="Remove"
+              hint={"Remove " + name(h)}
+              onPress={() => onRemove(h)}
+            />
+          </View>
+        );
+      })}
+    </View>
+  );
+  const form = (
+    <View style={{ width: wide ? 320 : undefined, gap: 12 }}>
+      {hosts.length ? (
+        <Subheading>Add a device</Subheading>
+      ) : (
+        <Heading>Connect to QuotaBar</Heading>
       )}
-      <View style={{ gap: 12 }}>
-        {hosts.length ? (
-          <Subheading>Add a device</Subheading>
-        ) : (
-          <Heading>Connect to QuotaBar</Heading>
-        )}
-        <AddDevice onAdd={onAdd} />
-        {!hosts.length && (
-          <Link label="Explore sample data" onPress={onSample} />
-        )}
-      </View>
+      {!!hosts.length && (
+        <Txt color={c.sub}>
+          Run <Code>quotabar token</Code> on the computer.
+        </Txt>
+      )}
+      <AddDevice onAdd={onAdd} />
+      {!hosts.length && (
+        <Link label="Explore sample data" onPress={onSample} />
+      )}
+    </View>
+  );
+  return (
+    <View
+      style={
+        wide
+          ? { flexDirection: "row", alignItems: "flex-start", gap: 24 }
+          : { gap: 32 }
+      }
+    >
+      {list}
+      {form}
     </View>
   );
 }

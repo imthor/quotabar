@@ -162,9 +162,8 @@ function glance(rows) {
       detail:
         r.state === "unknown"
           ? `Updated ${clock(w.observed ?? r.observed)}`
-          : w.reset
-            ? `${label(w)} resets ${clock(w.reset)}`
-            : label(w),
+          : (level(w) === "low" ? "Low · usable. " : "") +
+            (w.reset ? `${label(w)} resets ${clock(w.reset)}` : label(w)),
       ...(w.reset && { until: w.reset }),
     };
   });

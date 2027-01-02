@@ -38,6 +38,7 @@
     alerts = load("alerts", {}),
     cache = {}, // Last snapshot per device address.
     problems = {}, // "offline" or "denied" per device address.
+    sessionOk = {}, // Devices whose check succeeded during this page load.
     sources = {}, // Runs per device address, before merging.
     series = new Map(), // Chart points per window and range.
     charts = new Map(); // Drawn charts, for hover.
@@ -49,6 +50,7 @@
     refreshed = 0,
     runsAt = 0,
     busy = false,
+    checking = false, // A refresh is in flight and has not settled.
     shown = "";
 
   const icon = (path, cls) =>
@@ -113,10 +115,14 @@
     native.postMessage(JSON.stringify(pending));
   }
 
+  const phase = (url) =>
+    sessionOk[url] ? "ok" : checking ? "pending" : "";
   async function refresh() {
     if (busy) return;
     busy = true;
+    checking = true;
     $("#refresh").disabled = true;
+    render();
     await Promise.all(
       hosts.map(async (h) => {
         try {
@@ -124,12 +130,17 @@
           if (!hosts.includes(h)) return;
           cache[h.url] = { snapshot };
           delete problems[h.url];
+          sessionOk[h.url] = true;
         } catch (e) {
-          if (hosts.includes(h)) problems[h.url] = problem(e);
+          if (hosts.includes(h)) {
+            problems[h.url] = problem(e);
+            delete sessionOk[h.url];
+          }
         }
       }),
     );
     busy = false;
+    checking = false;
     $("#refresh").disabled = false;
     refreshed = now();
     save("cache", cache);
@@ -213,7 +224,16 @@
       )
       .join("");
   function cell(w) {
-    return `<span class="cell ${level(w)}"><span class="label">${esc(label(w))} left</span><strong>${passed(w) ? "–" : percent(w.left)}</strong><span class="bar"><i style="width:${passed(w) ? 0 : +w.left}%"></i></span><small${w.reset ? ` title="${esc(clock(w.reset))}"` : ""}>${resets(w)}</small></span>`;
+    const f = windowFact(w),
+      bar =
+        f.bar == null
+          ? ""
+          : `<span class="bar" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, Number(f.bar)))}%"></i></span>`,
+      line = f.reset || (f.kind === "ready" ? "" : f.text);
+    return `<span class="cell ${f.kind}"><span class="label">${esc(label(w))} left, ${esc(f.text)}</span><strong>${esc(f.percent)}</strong>${bar}<small${f.reset ? ` title="${esc(f.reset)}"` : ""}>${esc(line)}</small></span>`;
+  }
+  function missingCell(name) {
+    return `<span class="cell unknown"><span class="label">${esc(name)} left, Not reported</span><strong>–</strong><small>Not reported</small></span>`;
   }
   function quotas() {
     if (!all.length)
@@ -229,15 +249,16 @@
         details = l.repeat
           ? [l.name]
           : [several(r) ? r.account : "", l.name, note(r)];
-      const inner = `<span class="tool">${l.repeat ? '<span class="logo"></span>' : logo(r.provider)}<span>${l.repeat ? "" : `<b>${esc(r.provider)}</b>`}${details
-        .filter(Boolean)
-        .map((s) => `<small>${esc(s)}</small>`)
-        .join("")}</span></span>${columns
-        .map((c) => {
-          const cells = l.windows.filter((w) => label(w) === c);
-          return `<span>${cells.map(cell).join("")}</span>`;
-        })
-        .join("")}`;
+      const status = lineStatus(l.windows),
+        inner = `<span class="tool">${l.repeat ? '<span class="logo"></span>' : logo(r.provider)}<span>${l.repeat ? "" : `<b>${esc(r.provider)}</b>`}${details
+          .filter(Boolean)
+          .map((s) => `<small>${esc(s)}</small>`)
+          .join("")}</span><span class="status ${status.kind}">${esc(status.text)}</span></span>${columns
+          .map((c) => {
+            const cells = l.windows.filter((w) => label(w) === c);
+            return `<span>${cells.length ? cells.map(cell).join("") : missingCell(c)}</span>`;
+          })
+          .join("")}`;
       return l.key
         ? `<a class="row" href="${link({ page: "quotas", tool: l.key })}">${inner}${icon("m9 5 7 7-7 7", "chevron")}</a>`
         : `<div class="row">${inner}</div>`;
@@ -309,7 +330,7 @@
   function activity(at) {
     const year = at.range === "year",
       weeks = year ? 53 : 12,
-      { total, days, hours, models } = usage(runs, { ...at, weeks }),
+      { total, dayCount, days, hours, models } = usage(runs, { ...at, weeks }),
       tools = new Map((runs || []).map((r) => [account(r), r]));
     if (runs && !total && !at.tool)
       return `<h1>No runs yet</h1><p class="note">See when you use each tool and which models you use most. Run <code>quotabar setup</code> to start recording.</p>`;
@@ -319,52 +340,70 @@
         [...tools.values()].filter((x) => x.provider === r.provider).length > 1;
       return `<option value="${esc(k)}"${at.tool === k ? " selected" : ""}>${esc(r.provider + (several ? ` (${r.account})` : ""))}</option>`;
     };
-    const filter =
+    const picked = at.day ? new Date(at.day + "T00:00") : null,
+      pickedLabel =
+        picked && !Number.isNaN(picked.getTime())
+          ? picked.toLocaleDateString([], {
+              weekday: "short",
+              month: "short",
+              day: "numeric",
+            })
+          : "",
+      shown = at.day ? dayCount || 0 : total,
+      peak = hours.reduce((best, n, i) => (n > hours[best] ? i : best), 0),
+      hourLabel = shown
+        ? `Busiest around ${hourName(peak)}`
+        : "No runs";
+    const filter = `<div class="filters"><label>Range<select id="range"><option value=""${!year ? " selected" : ""}>12 weeks</option><option value="year"${year ? " selected" : ""}>1 year</option></select></label>${
       tools.size > 1
-        ? `<select id="tool" aria-label="Tool"><option value="">All tools</option>${[...tools].map(option).join("")}</select>`
-        : "";
+        ? `<label>Tool<select id="tool"><option value="">All tools</option>${[...tools].map(option).join("")}</select></label>`
+        : ""
+    }</div>`;
     const months = monthNames(days)
       .map(([i, text]) => `<span style="grid-column:${i + 1}">${text}</span>`)
       .join("");
     const cells = days
       .map(({ key: k, shade, text }) => {
         const on = at.day === k;
-        return `<a href="${link({ ...at, day: on ? "" : k })}" class="l${shade}"${on ? ' aria-current="true"' : ""} title="${text}" aria-label="${text}"></a>`;
+        return `<a href="${link({ ...at, day: on ? "" : k })}" class="l${shade}"${on ? ' aria-current="date"' : ""} title="${esc(text)}" aria-label="${esc(text)}"></a>`;
       })
       .join("");
+    const dow = ["S", "M", "T", "W", "T", "F", "S"]
+      .map((d) => `<span>${d}</span>`)
+      .join("");
     const most = Math.max(1, ...hours),
-      visible = at.models ? models : models.slice(0, 6),
-      on = at.day ? " on " + monthDay(new Date(at.day + "T00:00")) : "";
-    const byModel = models.length
-      ? `<section><h2>By model${esc(on)}</h2><ul class="models">${visible.map((m) => `<li>${logo(m.provider)}<span>${esc(m.model)}</span><span>${plural(m.count, "run")}</span></li>`).join("")}</ul>${models.length > visible.length ? `<a href="${link({ ...at, models: "all" })}">Show ${models.length - visible.length} more</a>` : ""}</section>`
+      visible = at.models ? models : models.slice(0, 6);
+    const card = pickedLabel
+      ? `<div class="picked"><div><small>Selected day · ${esc(pickedLabel)}</small><strong>${esc(plural(dayCount || 0, "run"))}</strong></div><a href="${link({ ...at, day: "" })}">Show all days</a></div>`
       : "";
-    return `<div class="title"><h1>${runs ? `${plural(total, "run")} in the last ${year ? "year" : "12 weeks"}` : "Loading runs"}</h1><div class="controls">${filter}${ranges(
-      [
-        ["12 weeks", { ...at, range: "" }, !year],
-        ["1 year", { ...at, range: "year" }, year],
-      ],
-    )}</div></div><div class="activity${year ? " year" : ""}"><section class="days"><div class="months">${months}</div><div class="cells">${cells}</div></section><section class="hours"><div class="title"><h2>By hour${esc(on)}</h2>${at.day ? `<a href="${link({ ...at, day: "" })}">Show all days</a>` : ""}</div><div class="bars">${hours
+    const byModel = models.length
+      ? `<section><h2>By model</h2><ul class="models">${visible.map((m) => `<li>${logo(m.provider)}<span>${esc(m.model || "Model not reported")}</span><span>${plural(m.count, "run")}</span></li>`).join("")}</ul>${models.length > visible.length ? `<a href="${link({ ...at, models: "all" })}">Show ${models.length - visible.length} more</a>` : ""}</section>`
+      : "";
+    return `<div class="title"><h1>${runs ? `<span class="count">${esc(plural(total, "run"))}</span> <span class="quiet">in the last ${year ? "year" : "12 weeks"}</span>` : "Loading runs"}</h1></div>${filter}<div class="activity${year ? " year" : ""}"><section class="days"><div class="cal"><div class="dow" aria-hidden="true"><span></span>${dow}</div><div class="cal-main"><div class="months">${months}</div><div class="cells">${cells}</div></div></div><p class="legend"><span class="sr-only">Days start on Sunday.</span><span>Less</span><i class="swatch"></i><i class="swatch l1"></i><i class="swatch l2"></i><i class="swatch l3"></i><i class="swatch l4"></i><span>More</span><span class="spacer"></span><span>Tap a day</span></p></section><section class="hours">${card}<div class="title"><h2>By hour</h2></div><div class="bars" role="img" aria-label="${esc(hourLabel)}">${hours
       .map(
         (n, h) =>
-          `<span title="${plural(n, "run")} at ${hourName(h)}"><i style="height:${(n / most) * 100}%"></i></span>`,
+          `<span title="${esc(plural(n, "run"))} at ${esc(hourName(h))}"><i style="height:${n ? (n / most) * 100 : 0}%"></i></span>`,
       )
       .join(
         "",
       )}</div><div class="axis">${[0, 6, 12, 18].map((h) => `<small>${hourName(h)}</small>`).join("")}</div></section></div>${byModel}`;
   }
 
-  function devices() {
-    const list = hosts.map((h, i) => {
-      const state = {
-        denied: "Token rejected. Remove this device and add it again.",
-        offline: "Offline",
-      }[problems[h.url]];
-      const where =
-        h.url === "sample" ? "Sample data" : h.url || "This computer";
-      return `<li><span><b>${esc(hostName(h))}</b>${where === hostName(h) ? "" : `<small>${esc(where)}</small>`}${state ? `<small class="error">${state}</small>` : ""}</span><button data-remove="${i}" aria-label="Remove ${esc(hostName(h))}">Remove</button></li>`;
-    });
+  function deviceForm(empty) {
     const here = !native && !hosts.some((h) => h.url === "");
-    return `${hosts.length ? `<h1>Devices</h1><ul class="devices">${list.join("")}</ul>` : ""}<form novalidate>${hosts.length ? "<h2>Add a device</h2>" : "<h1>Connect to QuotaBar</h1>"}<label for="url">Address</label><input type="url" id="url" autocomplete="off" placeholder="https://device.tailnet.ts.net" value="${here ? esc(location.origin) : ""}"><label for="token">Token from <code>quotabar token</code></label><input type="password" id="token" autocomplete="off"><p class="error" id="error" role="alert"></p><button type="submit" class="primary">Add device</button>${!hosts.length && native ? '<button type="button" id="sample">Explore sample data</button>' : ""}</form>`;
+    return `<form class="${empty ? "" : "pair"}" novalidate>${empty ? "<h1>Connect to QuotaBar</h1>" : "<h2>Add a device</h2>"}<p>Run <code>quotabar token</code> on the computer.</p><label for="url">Address</label><input type="url" id="url" autocomplete="off" placeholder="https://device.tailnet.ts.net" value="${here ? esc(location.origin) : ""}"><label for="token">Token</label><input type="password" id="token" autocomplete="off"><p class="error" id="error" role="alert"></p><button type="submit" class="primary">Add device</button>${empty && native ? '<button type="button" id="sample">Explore sample data</button>' : ""}</form>`;
+  }
+  function devices() {
+    if (!hosts.length) return deviceForm(true);
+    const listed = hosts.map((h, i) => {
+      const info = deviceHealth(h.url, problems[h.url], phase(h.url)),
+        where = h.url === "sample" ? "Sample data" : h.url || "This computer";
+      return `<li><span><b>${esc(hostName(h))}</b>${where === hostName(h) ? "" : `<small>${esc(where)}</small>`}<small class="health ${info.kind}"><b>${esc(info.title)}</b>${info.detail ? `<span>${esc(info.detail)}</span>` : ""}</small></span><button data-remove="${i}" aria-label="Remove ${esc(hostName(h))}">Remove</button></li>`;
+    });
+    const kinds = hosts.map(
+      (h) => deviceHealth(h.url, problems[h.url], phase(h.url)).kind,
+    );
+    return `<div class="devices-layout"><section><h1>Devices</h1><p class="summary">${esc(deviceSummary(kinds))}</p><ul class="devices">${listed.join("")}</ul></section>${deviceForm(false)}</div>`;
   }
 
   function render() {
@@ -398,14 +437,14 @@
         i.id,
         i.value,
       ]),
-      scroll = view.querySelector(".year .days")?.scrollLeft;
+      scroll = view.querySelector(".cal-main")?.scrollLeft;
     view.innerHTML = html;
     for (const [id, value] of typed) {
       const input = document.getElementById(id);
       if (input) input.value = value;
     }
-    const days = view.querySelector(".days");
-    if (days) days.scrollLeft = scroll ?? days.scrollWidth;
+    const scroller = view.querySelector(".cal-main");
+    if (scroller) scroller.scrollLeft = scroll ?? scroller.scrollWidth;
     if (focus)
       [...view.querySelectorAll("a,input,select,button")]
         .find((e) => e.id === focus || e.getAttribute("href") === focus)
@@ -426,7 +465,7 @@
       refresh();
     } else if (b.dataset.remove) {
       const [h] = hosts.splice(+b.dataset.remove, 1);
-      for (const map of [cache, problems, sources]) delete map[h.url];
+      for (const map of [cache, problems, sources, sessionOk]) delete map[h.url];
       runs = Object.keys(sources).length ? mergeRuns(sources) : null;
       runsAt = 0;
       save("hosts", hosts);
@@ -454,6 +493,8 @@
       render();
     } else if (e.target.id === "tool")
       location.hash = hash({ ...route(), tool: e.target.value });
+    else if (e.target.id === "range")
+      location.hash = hash({ ...route(), range: e.target.value });
   });
   document.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -479,6 +520,7 @@
       const snapshot = await get(h, "snapshot");
       if (hosts.some((x) => x.url === url)) return;
       cache[url] = { snapshot };
+      sessionOk[url] = true;
     } catch (error) {
       return fail(
         problem(error) === "denied"
@@ -493,7 +535,7 @@
     const example = hosts.findIndex((x) => x.url === "sample");
     if (example >= 0) {
       hosts.splice(example, 1);
-      for (const map of [cache, sources]) delete map.sample;
+      for (const map of [cache, sources, sessionOk]) delete map.sample;
       runs = null;
     }
     hosts.push(h);
@@ -550,7 +592,6 @@
     if (native || !document.hidden) refresh();
   }, MAX_AGE * 1000);
   update();
-  render();
   refresh();
   if (!native && "serviceWorker" in navigator)
     navigator.serviceWorker.register("/sw.js");

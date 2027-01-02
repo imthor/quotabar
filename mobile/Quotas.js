@@ -6,16 +6,15 @@ import {
   columnNames,
   headline,
   label,
-  level,
+  lineStatus,
   lines,
   note,
   now,
-  passed,
   percent,
   readout,
-  resets,
   split,
   ticks,
+  windowFact,
 } from "./model";
 import {
   Choices,
@@ -31,28 +30,44 @@ import {
   useTheme,
 } from "./ui";
 
-// Two lines, as in `quotabar status`: what is left, then when it resets.
+const tone = (kind, c) =>
+  ({ ready: c.green, low: c.amber, out: c.red })[kind] || c.sub;
+// What is left, then the exact reset when that time is known.
 function Cell({ w }) {
   const c = useTheme(),
-    state = level(w),
-    color = state === "old" ? c.sub : state ? c.red : c.green;
+    f = windowFact(w),
+    color = tone(f.kind, c),
+    line = f.reset || (f.kind === "ready" ? "" : f.text);
   return (
     <View style={{ gap: 2 }}>
       <View style={{ ...row, gap: 8 }}>
         <Txt bold color={color} style={{ minWidth: 42 }}>
-          {passed(w) ? "–" : percent(w.left)}
+          {f.percent}
         </Txt>
-        <View style={{ flex: 1, height: 4, backgroundColor: c.line }}>
-          <View
-            style={{
-              height: 4,
-              width: (passed(w) ? 0 : w.left) + "%",
-              backgroundColor: color,
-            }}
-          />
-        </View>
+        {f.bar != null && (
+          <View style={{ flex: 1, height: 4, backgroundColor: c.line }}>
+            <View
+              style={{
+                height: 4,
+                width: Math.max(0, Math.min(100, Number(f.bar))) + "%",
+                backgroundColor: color,
+              }}
+            />
+          </View>
+        )}
       </View>
-      <Small>{resets(w)}</Small>
+      {!!line && <Small>{line}</Small>}
+    </View>
+  );
+}
+function Missing() {
+  const c = useTheme();
+  return (
+    <View style={{ gap: 2 }}>
+      <Txt bold color={c.sub}>
+        –
+      </Txt>
+      <Small>Not reported</Small>
     </View>
   );
 }
@@ -95,8 +110,9 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
         )}
         {list.map((l) => {
           const details = l.repeat
-            ? [l.name]
-            : [several(l.r) && l.r.account, l.name, note(l.r)];
+              ? [l.name]
+              : [several(l.r) && l.r.account, l.name, note(l.r)],
+            status = lineStatus(l.windows);
           return (
             <Pressable
               key={l.key || l.r.provider + l.r.account}
@@ -104,7 +120,15 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
               accessibilityLabel={[
                 l.r.provider,
                 ...details,
-                ...l.windows.map((w) => `${label(w)}: ${readout(w)}`),
+                status.text,
+                ...columns.map((name) => {
+                  const found = l.windows.filter((w) => label(w) === name);
+                  return found.length
+                    ? found
+                        .map((w) => `${label(w)}: ${readout(w)}`)
+                        .join(", ")
+                    : `${name}: Not reported`;
+                }),
               ]
                 .filter(Boolean)
                 .join(", ")}
@@ -132,19 +156,25 @@ export function Quotas({ rows, loading, troubles, onOpen }) {
                     <Small key={text}>{text}</Small>
                   ))}
                 </View>
+                <Txt bold color={tone(status.kind, c)}>
+                  {status.text}
+                </Txt>
                 {!!l.key && <Icon name="open" size={20} color={c.sub} />}
               </View>
-              {l.windows.length > 0 && (
+              {columns.length > 0 && (
                 <View style={grid}>
-                  {columns.map((name) => (
-                    <View key={name} style={{ flex: 1, gap: 12 }}>
-                      {l.windows
-                        .filter((w) => label(w) === name)
-                        .map((w) => (
-                          <Cell key={w.key} w={w} />
-                        ))}
-                    </View>
-                  ))}
+                  {columns.map((name) => {
+                    const found = l.windows.filter((w) => label(w) === name);
+                    return (
+                      <View key={name} style={{ flex: 1, gap: 12 }}>
+                        {found.length ? (
+                          found.map((w) => <Cell key={w.key} w={w} />)
+                        ) : (
+                          <Missing />
+                        )}
+                      </View>
+                    );
+                  })}
                 </View>
               )}
             </Pressable>

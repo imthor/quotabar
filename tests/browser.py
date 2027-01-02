@@ -51,14 +51,16 @@ with sync_playwright() as pw:
     page.get_by_role('link',name='Activity').click()
     expect(h1).to_contain_text('runs in the last 12 weeks')
     assert 78<=page.locator('.cells a').count()<=84
-    assert page.locator('.models li').count()==0
+    assert page.locator('.models li').count() >= 1
+    assert 'Model not reported' in page.locator('.models').inner_text()
     page.locator('#tool').select_option(label='Codex')
     page.locator('.cells a').nth(20).click()
     page.reload()
-    expect(page.locator('.hours h2')).to_contain_text('By hour on')
+    expect(page.locator('.hours h2')).to_have_text('By hour')
+    expect(page.locator('.picked')).to_contain_text('Selected day')
     assert page.locator('#tool option:checked').inner_text()=='Codex'
     page.get_by_text('Show all days').click()
-    page.get_by_text('1 year').click()
+    page.locator('#range').select_option(label='1 year')
     expect(h1).to_contain_text('in the last year')
     assert page.evaluate(fits)
 
